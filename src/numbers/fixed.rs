@@ -221,21 +221,28 @@ impl<const N: usize> FixedPoint<N> {
     /// Parses a decimal, rounding away any digits beyond `N`.
     pub fn parse_rounded(text: &str, rounding: Rounding) -> Result<Self, ParseFixedPointError> {
         let (mantissa, decimals) = parse_decimal(text)?;
+        Self::from_decimal(mantissa, decimals, rounding)
+    }
+
+    /// `mantissa · 10^(−decimals)`, rounding away any digits beyond `N`.
+    fn from_decimal(
+        mantissa: i128,
+        decimals: usize,
+        rounding: Rounding,
+    ) -> Result<Self, ParseFixedPointError> {
         let raw = if decimals <= N {
-            mantissa
-                .checked_mul(pow10_wide(N - decimals))
-                .ok_or(ParseFixedPointError::Overflow)?
+            mantissa.checked_mul(pow10_wide(N - decimals))
         } else {
-            match 10i128.checked_pow((decimals - N) as u32) {
+            Some(match 10i128.checked_pow((decimals - N) as u32) {
                 Some(denominator) => divide(mantissa, denominator, rounding),
                 // The divisor exceeds twice any mantissa that parses, so only
                 // the sign decides the result.
                 None => divide(mantissa.signum(), 10, rounding),
-            }
+            })
         };
-        i64::try_from(raw)
+        raw.and_then(|raw| i64::try_from(raw).ok())
             .map(Self)
-            .map_err(|_| ParseFixedPointError::Overflow)
+            .ok_or(ParseFixedPointError::Overflow)
     }
 
     pub fn abs(self) -> Self {
@@ -298,12 +305,8 @@ impl<const N: usize> FromStr for FixedPoint<N> {
         if decimals > N {
             return Err(ParseFixedPointError::Inexact);
         }
-        let raw = mantissa
-            .checked_mul(pow10_wide(N - decimals))
-            .ok_or(ParseFixedPointError::Overflow)?;
-        i64::try_from(raw)
-            .map(Self)
-            .map_err(|_| ParseFixedPointError::Overflow)
+        // Exact here, so the rounding is never used.
+        Self::from_decimal(mantissa, decimals, Rounding::Nearest)
     }
 }
 
