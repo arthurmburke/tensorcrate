@@ -550,6 +550,41 @@ pub fn accumulate_squared_deviations<T: Coefficient>(
     false
 }
 
+/// Multiply-adds per thread for a matrix product, a few tens of microseconds
+/// of work.
+const MATMUL_GRAIN: usize = 512 * 1024;
+
+/// Run a matrix product `kernel` over bands of its rows, on several threads
+/// when it is large enough. Each output row depends on one row of `a` alone, so
+/// the product is the same however it is split.
+fn matmul_split<T: Send + Sync>(
+    a: &[T],
+    b: &[T],
+    (rows, inner, cols): (usize, usize, usize),
+    out: &mut [T],
+    kernel: impl Fn(&[T], &[T], usize, usize, usize, &mut [T]) + Sync,
+) {
+    /// Whole blocks of the register-blocked kernels.
+    const ALIGN: usize = 12;
+    let grain = MATMUL_GRAIN
+        .div_ceil((inner * cols).max(1))
+        .next_multiple_of(ALIGN);
+    if rows < 2 * grain {
+        return kernel(a, b, rows, inner, cols, out);
+    }
+    assert!(a.len() == rows * inner && out.len() == rows * cols);
+    let base = crate::parallel::Shared(out.as_mut_ptr());
+    crate::parallel::for_ranges(rows, grain, ALIGN, |band| {
+        let a = &a[band.start * inner..band.end * inner];
+        // SAFETY: the bands are disjoint windows of `out`, which is borrowed
+        // mutably for the whole call.
+        let out = unsafe {
+            std::slice::from_raw_parts_mut(base.at(band.start * cols), band.len() * cols)
+        };
+        kernel(a, b, band.len(), inner, cols, out);
+    });
+}
+
 /// Writes `a·b` into `out`, returning whether the SIMD path ran.
 ///
 /// `out` is the caller's final storage, so the product lands in its
@@ -572,7 +607,7 @@ pub fn matmul<T: Coefficient>(
             as_slice::<T, f32>(b),
             as_slice_mut::<T, f32>(out),
         ) {
-            crate::simd::f32k::matmul(a, b, rows, inner, cols, out);
+            matmul_split(a, b, (rows, inner, cols), out, crate::simd::f32k::matmul);
             return true;
         }
         if let (Some(a), Some(b), Some(out)) = (
@@ -580,7 +615,7 @@ pub fn matmul<T: Coefficient>(
             as_slice::<T, f64>(b),
             as_slice_mut::<T, f64>(out),
         ) {
-            crate::simd::f64k::matmul(a, b, rows, inner, cols, out);
+            matmul_split(a, b, (rows, inner, cols), out, crate::simd::f64k::matmul);
             return true;
         }
     }
@@ -604,7 +639,13 @@ pub fn matmul_add<T: Coefficient>(
             as_slice::<T, f32>(b),
             as_slice_mut::<T, f32>(addend),
         ) {
-            crate::simd::f32k::matmul_accumulate(a, b, rows, inner, cols, addend);
+            matmul_split(
+                a,
+                b,
+                (rows, inner, cols),
+                addend,
+                crate::simd::f32k::matmul_accumulate,
+            );
             return true;
         }
         if let (Some(a), Some(b), Some(addend)) = (
@@ -612,7 +653,13 @@ pub fn matmul_add<T: Coefficient>(
             as_slice::<T, f64>(b),
             as_slice_mut::<T, f64>(addend),
         ) {
-            crate::simd::f64k::matmul_accumulate(a, b, rows, inner, cols, addend);
+            matmul_split(
+                a,
+                b,
+                (rows, inner, cols),
+                addend,
+                crate::simd::f64k::matmul_accumulate,
+            );
             return true;
         }
     }
@@ -656,6 +703,53 @@ pub fn matvec<T: Coefficient>(
         }
     }
     false
+}
+
+/// Whether [`matvec`] and [`vecmat`] sum a `rows × cols` matrix of `T` with the
+/// kernels [`dot_rows`] and [`accumulate_rows`] run over parts of it.
+pub fn sums_in_bands<T: 'static>(rows: usize, cols: usize) -> bool {
+    (is::<T, f32>() || is::<T, f64>()) && rows.saturating_mul(cols) >= MIN_MATMUL_OPS
+}
+
+/// The dot product of each row of `matrix`, some rows of a larger one, with
+/// `vector`: those rows of [`matvec`].
+pub fn dot_rows<T: Coefficient>(matrix: &[T], vector: &[T], out: &mut [T]) {
+    for (slot, row) in out.iter_mut().zip(matrix.chunks_exact(vector.len())) {
+        // SAFETY: the casts check that the types are the same.
+        unsafe {
+            if let (Some(row), Some(vector)) = (as_slice::<T, f32>(row), as_slice(vector)) {
+                *slot = from_f32(crate::simd::f32k::dot(row, vector));
+            } else if let (Some(row), Some(vector)) = (as_slice::<T, f64>(row), as_slice(vector)) {
+                *slot = from_f64(crate::simd::f64k::dot(row, vector));
+            } else {
+                unreachable!("checked by `sums_in_bands`");
+            }
+        }
+    }
+}
+
+/// Add `vectorᵀ·matrix` into `totals`. Run over the bands of a larger matrix in
+/// order, with the matching parts of its vector, from zero, this is [`vecmat`].
+pub fn accumulate_rows<T: Coefficient>(vector: &[T], matrix: &[T], totals: &mut [T]) {
+    let (rows, cols) = (vector.len(), totals.len());
+    // SAFETY: the casts check that the types are the same.
+    unsafe {
+        if let (Some(v), Some(m), Some(totals)) = (
+            as_slice::<T, f32>(vector),
+            as_slice::<T, f32>(matrix),
+            as_slice_mut::<T, f32>(totals),
+        ) {
+            crate::simd::f32k::matmul_accumulate(v, m, 1, rows, cols, totals);
+        } else if let (Some(v), Some(m), Some(totals)) = (
+            as_slice::<T, f64>(vector),
+            as_slice::<T, f64>(matrix),
+            as_slice_mut::<T, f64>(totals),
+        ) {
+            crate::simd::f64k::matmul_accumulate(v, m, 1, rows, cols, totals);
+        } else {
+            unreachable!("checked by `sums_in_bands`");
+        }
+    }
 }
 
 /// Adds `matrix·vector` into `addend`, returning whether the SIMD path ran.

@@ -16,6 +16,7 @@
 //! | `matmul`        | scalar loop, direct SIMD kernel, the Host API, and Metal           |
 //! | `simd`          | scalar loop, direct SIMD kernel and the Host API, per kernel       |
 //! | `dispatch`      | launch latency, pipelined launches, and host↔device transfers      |
+//! | `fused loads`   | transposed and `f16`/`bf16` operands of a fused program            |
 //! | `training`      | a whole MLP step (forward, backward, Adam), fused and unfused      |
 //! | `fem`           | assembled, element, and mixed block operators                    |
 //! | `solver`        | GMRES synchronization and triangular dependency schedules       |
@@ -57,6 +58,7 @@
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
+use half::{bf16, f16};
 use tensorcrate::optim::{Adam, Rule};
 use tensorcrate::tensors::fused::{
     self, Builder, DType, Decl, Fusable, Mode, Program, RowStatistic, Var,
@@ -343,6 +345,20 @@ trait Flat {
 impl<B: Backend> Flat for Vector<f32, B> {
     fn flat(&self) -> Vec<f32> {
         self.to_backend::<Host>().into_vec()
+    }
+}
+
+impl<B: Backend> Flat for Vector<f16, B> {
+    fn flat(&self) -> Vec<f32> {
+        let host = self.to_backend::<Host>();
+        host.data().iter().map(|x| x.to_f32()).collect()
+    }
+}
+
+impl<B: Backend> Flat for Vector<bf16, B> {
+    fn flat(&self) -> Vec<f32> {
+        let host = self.to_backend::<Host>();
+        host.data().iter().map(|x| x.to_f32()).collect()
     }
 }
 
@@ -1047,6 +1063,88 @@ fn fusion(bench: &mut Bench) {
     }
 }
 
+// ---- fused loads and element types ---------------------------------------------
+
+/// `(x + y)·0.5 + y` with `x` stored transposed, so one operand is read down
+/// its columns.
+fn transposed_program(rows: usize, cols: usize) -> Program {
+    let mut b = Builder::new();
+    let x = b.input(Decl::matrix(DType::F32, (cols, rows)));
+    let y = b.input(Decl::matrix(DType::F32, (rows, cols)));
+    let xt = b.transpose(x, 0, 1);
+    let sum = b.add(xt, y);
+    let half = b.scale(sum, 0.5);
+    let out = b.add(half, y);
+    b.output(out, DType::F32);
+    b.build().unwrap()
+}
+
+fn transposed<B: Kernels>(
+    program: &Program,
+    rows: usize,
+    cols: usize,
+) -> impl FnMut() -> Matrix<f32, B> {
+    let x = matrix::<B>(cols, rows, 1);
+    let y = matrix::<B>(rows, cols, 2);
+    move || {
+        let inputs: [&dyn Fusable<B>; 2] = [&x, &y];
+        program.run(&inputs, &mut []).remove(0).into_matrix::<f32>()
+    }
+}
+
+/// `x·y + x`, stored as `dtype` and computed in `T`.
+fn stored_program<T: tensorcrate::numbers::Real>(dtype: DType, len: usize) -> Program<T> {
+    let mut b = Builder::<T>::new();
+    let x = b.input(Decl::vector(dtype, len));
+    let y = b.input(Decl::vector(dtype, len));
+    let product = b.mul(x, y);
+    let sum = b.add(product, x);
+    b.output(sum, dtype);
+    b.build().unwrap()
+}
+
+/// How the fused kernels read their operands: down columns, and from the
+/// compact element types, both widened to `f32` and computed in directly.
+fn fused_loads(bench: &mut Bench) {
+    const G: &str = "fused loads";
+
+    for (rows, cols) in bench.cfg.pick(&[(64, 64), (256, 256), (1024, 1024)]) {
+        let program = transposed_program(rows, cols);
+        let title = format!("transposed operand, {rows}×{cols}");
+        fusion_case!(bench, G, title, Work::Elements(rows * cols), 1e-5, |B| {
+            transposed::<B>(&program, rows, cols)
+        });
+    }
+
+    macro_rules! stored {
+        ($name:literal, $stored:ty, $dtype:expr, $computed:ty, $len:expr) => {{
+            let len = $len;
+            let program = stored_program::<$computed>($dtype, len);
+            let title = format!("{}, n={len}", $name);
+            fusion_case!(bench, G, title, Work::Elements(len), 2e-2, |B| {
+                let narrow = |seed| {
+                    let values = values(len, seed);
+                    let values = values.into_iter().map(<$stored>::from_f32);
+                    Vector::new(values.collect::<Vec<_>>()).to_backend::<B>()
+                };
+                let (x, y) = (narrow(1), narrow(2));
+                let program = &program;
+                move || {
+                    let inputs: [&dyn Fusable<B>; 2] = [&x, &y];
+                    let out = program.run(&inputs, &mut []).remove(0);
+                    out.into_vector::<$stored>()
+                }
+            });
+        }};
+    }
+    for len in bench.cfg.pick(&[4_096, 65_536, 1 << 20]) {
+        stored!("f16 stored, f32 computed", f16, DType::F16, f32, len);
+        stored!("bf16 stored, f32 computed", bf16, DType::Bf16, f32, len);
+        stored!("f16 stored and computed", f16, DType::F16, f16, len);
+        stored!("bf16 stored and computed", bf16, DType::Bf16, bf16, len);
+    }
+}
+
 // ---- matmul tiers -------------------------------------------------------------
 
 fn naive_matmul(a: &[f32], b: &[f32], n: usize, out: &mut [f32]) {
@@ -1510,6 +1608,7 @@ fn main() {
     );
 
     fusion(&mut bench);
+    fused_loads(&mut bench);
     matmul(&mut bench);
     simd(&mut bench);
     dispatch(&mut bench);

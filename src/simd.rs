@@ -1067,4 +1067,4 @@ pub mod fft_f32 {
 #[path = "simd_x86.rs"]
 mod x86;
 #[cfg(target_arch = "x86_64")]
-pub use x86::{f32k, f64k, fft_f32};
+pub use x86::{f32k, f64k, fft_f32, transpose_f32};

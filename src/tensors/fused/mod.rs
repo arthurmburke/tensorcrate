@@ -119,7 +119,7 @@ mod view;
 pub use builder::{Builder, Decl, MatrixVar, ScalarVar, TensorVar, Var, VectorVar};
 pub use graph::Graph;
 pub use interpret::{Slice, SliceMut};
-pub(crate) use interpret::{host, host_matmul};
+pub(crate) use interpret::{host, host_matmul, host_sum};
 #[cfg(all(feature = "metal", target_os = "macos"))]
 pub(crate) use metal::{metal, metal_matmul, metal_row_moments, metal_sum, metal_with_statistics};
 pub use mode::{Mode, mode, set_mode, with_mode};

@@ -9,7 +9,11 @@ use crate::numbers::Real;
 pub(super) fn convert<T: Real, U: Real>(values: &[T]) -> Vec<U> {
     match same::<T, U>(values) {
         Some(values) => values.to_vec(),
-        None => values.iter().map(|&x| U::from_f64(x.into_f64())).collect(),
+        None => {
+            let mut out = vec![U::zero(); values.len()];
+            convert_into(values, &mut out);
+            out
+        }
     }
 }
 
@@ -17,6 +21,7 @@ pub(super) fn convert<T: Real, U: Real>(values: &[T]) -> Vec<U> {
 pub(super) fn convert_into<T: Real, U: Real>(values: &[T], out: &mut [U]) {
     match same::<T, U>(values) {
         Some(values) => out.copy_from_slice(values),
+        None if crate::compact::convert(values, out) => {}
         None => {
             for (out, &x) in out.iter_mut().zip(values) {
                 *out = U::from_f64(x.into_f64());
