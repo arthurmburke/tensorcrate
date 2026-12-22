@@ -485,10 +485,9 @@ pub(crate) fn compact_value<T: Real>(op: Analytic, x: T) -> Option<T> {
         x
     } else if let Some(x) = as_type::<T, f16>(x) {
         x.to_f32()
-    } else if let Some(x) = as_type::<T, bf16>(x) {
-        x.to_f32()
     } else {
-        return None;
+        let x = as_type::<T, bf16>(x)?;
+        x.to_f32()
     };
     let round = |y: f32| -> T {
         if TypeId::of::<T>() == TypeId::of::<f32>() {

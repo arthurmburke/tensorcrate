@@ -16,7 +16,9 @@
 use std::cmp::Ordering;
 use std::fmt;
 use std::iter::{Product, Sum};
-use std::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Rem, RemAssign, Sub, SubAssign};
+use std::ops::{
+    Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Rem, RemAssign, Sub, SubAssign,
+};
 use std::str::FromStr;
 
 use num_traits::{Bounded, FromPrimitive, Num, NumCast, One, Signed, ToPrimitive, Zero};
@@ -83,19 +85,28 @@ const fn pow10(n: usize) -> i64 {
 
 /// `numerator / denominator` rounded as asked; `denominator` must be nonzero.
 fn divide(numerator: i128, denominator: i128, rounding: Rounding) -> i128 {
-    let (numerator, denominator) = if denominator < 0 { (-numerator, -denominator) } else { (numerator, denominator) };
+    let (numerator, denominator) = if denominator < 0 {
+        (-numerator, -denominator)
+    } else {
+        (numerator, denominator)
+    };
     let quotient = numerator / denominator; // truncated toward zero
     let remainder = numerator % denominator;
     if remainder == 0 {
         return quotient;
     }
-    let away = if numerator < 0 { quotient - 1 } else { quotient + 1 };
+    let away = if numerator < 0 {
+        quotient - 1
+    } else {
+        quotient + 1
+    };
     match rounding {
         Rounding::TowardZero => quotient,
         Rounding::Floor => quotient.min(away),
         Rounding::Ceil => quotient.max(away),
         Rounding::Nearest => {
-            if 2 * remainder.abs() >= denominator {
+            // `2 * remainder >= denominator`, without the overflow.
+            if remainder.abs() >= denominator - remainder.abs() {
                 away
             } else {
                 quotient
@@ -106,7 +117,9 @@ fn divide(numerator: i128, denominator: i128, rounding: Rounding) -> i128 {
 
 /// `10^n` as an `i128`, for rescaling across precisions (`n` ≤ 36).
 fn pow10_wide(n: usize) -> i128 {
-    10i128.checked_pow(n as u32).expect("FixedPoint rescale beyond 10^38")
+    10i128
+        .checked_pow(n as u32)
+        .expect("FixedPoint rescale beyond 10^38")
 }
 
 /// Widens a raw count for exact intermediate arithmetic.
@@ -175,7 +188,11 @@ impl<const N: usize> FixedPoint<N> {
     }
 
     /// `self · rhs` at precision `K`, from the exact product, rounded once.
-    pub fn mul_to<const M: usize, const K: usize>(self, rhs: FixedPoint<M>, rounding: Rounding) -> FixedPoint<K> {
+    pub fn mul_to<const M: usize, const K: usize>(
+        self,
+        rhs: FixedPoint<M>,
+        rounding: Rounding,
+    ) -> FixedPoint<K> {
         let product = wide(self.0) * wide(rhs.0); // exact, at precision N + M
         FixedPoint(narrow(rescale_raw(product, N + M, K, rounding)))
     }
@@ -185,7 +202,11 @@ impl<const N: usize> FixedPoint<N> {
     /// # Panics
     ///
     /// If `rhs` is zero.
-    pub fn div_to<const M: usize, const K: usize>(self, rhs: FixedPoint<M>, rounding: Rounding) -> FixedPoint<K> {
+    pub fn div_to<const M: usize, const K: usize>(
+        self,
+        rhs: FixedPoint<M>,
+        rounding: Rounding,
+    ) -> FixedPoint<K> {
         assert!(rhs.0 != 0, "FixedPoint division by zero");
         // self/rhs = (a·10⁻ᴺ)/(b·10⁻ᴹ); at precision K the raw result is a·10^(K+M-N)/b.
         let shift = (K + M) as isize - N as isize;
@@ -200,8 +221,21 @@ impl<const N: usize> FixedPoint<N> {
     /// Parses a decimal, rounding away any digits beyond `N`.
     pub fn parse_rounded(text: &str, rounding: Rounding) -> Result<Self, ParseFixedPointError> {
         let (mantissa, decimals) = parse_decimal(text)?;
-        let raw = rescale_raw(mantissa, decimals, N, rounding);
-        i64::try_from(raw).map(Self).map_err(|_| ParseFixedPointError::Overflow)
+        let raw = if decimals <= N {
+            mantissa
+                .checked_mul(pow10_wide(N - decimals))
+                .ok_or(ParseFixedPointError::Overflow)?
+        } else {
+            match 10i128.checked_pow((decimals - N) as u32) {
+                Some(denominator) => divide(mantissa, denominator, rounding),
+                // The divisor exceeds twice any mantissa that parses, so only
+                // the sign decides the result.
+                None => divide(mantissa.signum(), 10, rounding),
+            }
+        };
+        i64::try_from(raw)
+            .map(Self)
+            .map_err(|_| ParseFixedPointError::Overflow)
     }
 
     pub fn abs(self) -> Self {
@@ -221,7 +255,9 @@ impl<const N: usize> FixedPoint<N> {
 fn rescale_raw(raw: i128, from: usize, to: usize, rounding: Rounding) -> i128 {
     match to.cmp(&from) {
         Ordering::Equal => raw,
-        Ordering::Greater => raw.checked_mul(pow10_wide(to - from)).expect("FixedPoint overflow"),
+        Ordering::Greater => raw
+            .checked_mul(pow10_wide(to - from))
+            .expect("FixedPoint overflow"),
         Ordering::Less => divide(raw, pow10_wide(from - to), rounding),
     }
 }
@@ -262,8 +298,12 @@ impl<const N: usize> FromStr for FixedPoint<N> {
         if decimals > N {
             return Err(ParseFixedPointError::Inexact);
         }
-        let raw = mantissa.checked_mul(pow10_wide(N - decimals)).ok_or(ParseFixedPointError::Overflow)?;
-        i64::try_from(raw).map(Self).map_err(|_| ParseFixedPointError::Overflow)
+        let raw = mantissa
+            .checked_mul(pow10_wide(N - decimals))
+            .ok_or(ParseFixedPointError::Overflow)?;
+        i64::try_from(raw)
+            .map(Self)
+            .map_err(|_| ParseFixedPointError::Overflow)
     }
 }
 
@@ -277,10 +317,20 @@ impl<const N: usize> fmt::Display for FixedPoint<N> {
             None if f.alternate() => significant_decimals(self.0, N),
             None => N,
         };
+        // Digits past `N` are zeros, appended as text so that no precision overflows.
+        let padding = "0".repeat(decimals.saturating_sub(N));
+        let decimals = decimals.min(N);
         let shown = rescale_raw(wide(self.0), N, decimals, Rounding::Nearest);
         let unit = pow10_wide(decimals);
-        let (whole, fraction) = (shown.unsigned_abs() / unit.unsigned_abs(), shown.unsigned_abs() % unit.unsigned_abs());
-        let digits = if decimals == 0 { whole.to_string() } else { format!("{whole}.{fraction:0decimals$}") };
+        let (whole, fraction) = (
+            shown.unsigned_abs() / unit.unsigned_abs(),
+            shown.unsigned_abs() % unit.unsigned_abs(),
+        );
+        let digits = match (decimals, padding.is_empty()) {
+            (0, true) => whole.to_string(),
+            (0, false) => format!("{whole}.{padding}"),
+            _ => format!("{whole}.{fraction:0decimals$}{padding}"),
+        };
         f.pad_integral(shown >= 0, "", &digits)
     }
 }
@@ -338,7 +388,11 @@ impl<const N: usize> Rem for FixedPoint<N> {
     type Output = Self;
     /// Exact, with the sign of `self` (as for integers).
     fn rem(self, rhs: Self) -> Self {
-        Self(self.0.checked_rem(rhs.0).expect("FixedPoint remainder by zero"))
+        Self(
+            self.0
+                .checked_rem(rhs.0)
+                .expect("FixedPoint remainder by zero"),
+        )
     }
 }
 
@@ -412,7 +466,11 @@ impl<const N: usize> Signed for FixedPoint<N> {
         FixedPoint::abs(*self)
     }
     fn abs_sub(&self, other: &Self) -> Self {
-        if self <= other { Self::ZERO } else { *self - *other }
+        if self <= other {
+            Self::ZERO
+        } else {
+            *self - *other
+        }
     }
     fn signum(&self) -> Self {
         Self::from_int(self.0.signum())
@@ -464,7 +522,12 @@ impl<const N: usize> NumCast for FixedPoint<N> {
     /// Integers convert exactly; anything else through `f64`, rounded to nearest.
     fn from<T: ToPrimitive>(value: T) -> Option<Self> {
         match value.to_f64() {
-            Some(float) if float.fract() == 0.0 => value.to_i64().and_then(Self::from_i64),
+            // `to_i64` truncates, so a fraction too small for the `f64` to show
+            // would otherwise lose a whole unit.
+            Some(float) if float.fract() == 0.0 => match value.to_i64() {
+                Some(whole) if whole as f64 == float => Self::from_i64(whole),
+                _ => FixedPoint::from_f64(float, Rounding::Nearest),
+            },
             Some(float) => FixedPoint::from_f64(float, Rounding::Nearest),
             None => None,
         }
@@ -481,11 +544,19 @@ impl<const N: usize> Coefficient for FixedPoint<N> {
     }
 
     fn trunc_div(self, rhs: Self) -> Self {
-        Self::from_int(self.0.checked_div(rhs.0).expect("FixedPoint division by zero"))
+        Self::from_int(
+            self.0
+                .checked_div(rhs.0)
+                .expect("FixedPoint division by zero"),
+        )
     }
 
     fn round(self) -> Self {
-        Self::from_int(narrow(divide(wide(self.0), wide(Self::SCALE), Rounding::Nearest)))
+        Self::from_int(narrow(divide(
+            wide(self.0),
+            wide(Self::SCALE),
+            Rounding::Nearest,
+        )))
     }
 
     fn magnitude(self) -> f64 {
@@ -536,15 +607,21 @@ mod serde_impls {
                 }
 
                 fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
-                    value.checked_mul(FixedPoint::<N>::SCALE).map(FixedPoint).ok_or_else(|| E::custom("out of range"))
+                    value
+                        .checked_mul(FixedPoint::<N>::SCALE)
+                        .map(FixedPoint)
+                        .ok_or_else(|| E::custom("out of range"))
                 }
 
                 fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
-                    i64::try_from(value).map_err(|_| E::custom("out of range")).and_then(|v| self.visit_i64(v))
+                    i64::try_from(value)
+                        .map_err(|_| E::custom("out of range"))
+                        .and_then(|v| self.visit_i64(v))
                 }
 
                 fn visit_f64<E: de::Error>(self, value: f64) -> Result<Self::Value, E> {
-                    FixedPoint::from_f64(value, Rounding::Nearest).ok_or_else(|| E::custom("not a finite number in range"))
+                    FixedPoint::from_f64(value, Rounding::Nearest)
+                        .ok_or_else(|| E::custom("not a finite number in range"))
                 }
             }
 
@@ -587,11 +664,23 @@ mod tests {
         // A rule's own rounding: 0.07 · 0.25 = 0.0175, up to the cent.
         let fee: Cents = Cents::from_raw(7).mul_to::<6, 2>(m("0.25"), Rounding::Ceil);
         assert_eq!(fee, Cents::from_raw(2));
-        assert_eq!(m("0.0175").rescale::<2>(Rounding::Floor), Cents::from_raw(1));
-        assert_eq!(m("-0.0175").rescale::<2>(Rounding::Floor), Cents::from_raw(-2));
-        assert_eq!(m("-0.0175").rescale::<2>(Rounding::TowardZero), Cents::from_raw(-1));
+        assert_eq!(
+            m("0.0175").rescale::<2>(Rounding::Floor),
+            Cents::from_raw(1)
+        );
+        assert_eq!(
+            m("-0.0175").rescale::<2>(Rounding::Floor),
+            Cents::from_raw(-2)
+        );
+        assert_eq!(
+            m("-0.0175").rescale::<2>(Rounding::TowardZero),
+            Cents::from_raw(-1)
+        );
         // Across precisions: $1.75 over 100 contracts is $0.0175 each.
-        let each: Micros = "1.75".parse::<Cents>().unwrap().div_to::<2, 6>("100".parse::<Cents>().unwrap(), Rounding::Nearest);
+        let each: Micros = "1.75"
+            .parse::<Cents>()
+            .unwrap()
+            .div_to::<2, 6>("100".parse::<Cents>().unwrap(), Rounding::Nearest);
         assert_eq!(each, m("0.0175"));
     }
 
@@ -610,18 +699,33 @@ mod tests {
         assert_eq!(format!("{:#}", Micros::ZERO), "0");
         assert_eq!(format!("{:>#8}", m("0.000001")), "0.000001");
         assert_eq!(format!("{:>#7}", m("4.5")), "    4.5");
-        assert_eq!("0.1234567".parse::<Micros>(), Err(ParseFixedPointError::Inexact));
-        assert_eq!(Micros::parse_rounded("0.1234567", Rounding::Nearest), Ok(m("0.123457")));
+        assert_eq!(
+            "0.1234567".parse::<Micros>(),
+            Err(ParseFixedPointError::Inexact)
+        );
+        assert_eq!(
+            Micros::parse_rounded("0.1234567", Rounding::Nearest),
+            Ok(m("0.123457"))
+        );
         assert_eq!("".parse::<Micros>(), Err(ParseFixedPointError::Empty));
-        assert_eq!("1.2.3".parse::<Micros>(), Err(ParseFixedPointError::Invalid));
-        assert_eq!("99999999999999".parse::<Micros>(), Err(ParseFixedPointError::Overflow));
+        assert_eq!(
+            "1.2.3".parse::<Micros>(),
+            Err(ParseFixedPointError::Invalid)
+        );
+        assert_eq!(
+            "99999999999999".parse::<Micros>(),
+            Err(ParseFixedPointError::Overflow)
+        );
         assert_eq!(".5".parse::<Micros>(), Ok(m("0.5")));
     }
 
     #[test]
     fn floats_convert_at_their_decimal_value() {
         assert_eq!(Micros::from_f64(0.1, Rounding::Nearest), Some(m("0.1")));
-        assert_eq!(Micros::from_f64(4087.93, Rounding::Nearest), Some(m("4087.93")));
+        assert_eq!(
+            Micros::from_f64(4087.93, Rounding::Nearest),
+            Some(m("4087.93"))
+        );
         assert_eq!(Micros::from_f64(f64::NAN, Rounding::Nearest), None);
         assert_eq!(Micros::from_f64(1e20, Rounding::Nearest), None);
         assert_eq!(m("0.0175").to_f64(), 0.0175);
@@ -634,7 +738,10 @@ mod tests {
         assert_eq!(Coefficient::round(m("2.5")), m("3"));
         assert_eq!(Coefficient::round(m("-2.5")), m("-3"));
         assert_eq!(m("-1.5").magnitude(), 1.5);
-        assert_eq!(<Micros as Num>::from_str_radix("10", 16), Err(ParseFixedPointError::Invalid));
+        assert_eq!(
+            <Micros as Num>::from_str_radix("10", 16),
+            Err(ParseFixedPointError::Invalid)
+        );
     }
 
     #[test]

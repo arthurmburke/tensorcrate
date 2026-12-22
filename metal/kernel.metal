@@ -1052,7 +1052,7 @@ inline float normal_ppf(float p, float mean, float stddev) {
 
 inline float inverse_gaussian_pdf(float x, float mean, float shape) {
     if (!(mean > 0.0f) || !(shape > 0.0f)) return NAN;
-    if (x <= 0.0f) return 0.0f;
+    if (x <= 0.0f || x == INFINITY) return 0.0f;
     float deviation = x - mean;
     float exponent = -shape * deviation * deviation / (2.0f * mean * mean * x);
     return sqrt(shape / (2.0f * M_PI_F * x * x * x)) * exp(exponent);
@@ -1063,7 +1063,9 @@ inline float inverse_gaussian_pdf(float x, float mean, float shape) {
 // rate, and only their product is representable.
 inline float inverse_gaussian_cdf(float x, float mean, float shape) {
     if (!(mean > 0.0f) || !(shape > 0.0f)) return NAN;
+    if (isnan(x)) return NAN;
     if (x <= 0.0f) return 0.0f;
+    if (x == INFINITY) return 1.0f;
     float scale = sqrt(shape / x);
     float ratio = x / mean;
     float lower = scale * (ratio - 1.0f);
@@ -1074,8 +1076,7 @@ inline float inverse_gaussian_cdf(float x, float mean, float shape) {
 
 // No elementary inverse, so this brackets the answer and then takes Newton
 // steps that are rejected in favour of a bisection whenever they would leave
-// the bracket. Thirty passes is past convergence for `f32` and bounds the
-// worst case at a bracket narrower than the floats in it.
+// the bracket or stop shrinking. The pass limit only bounds the worst case.
 inline float inverse_gaussian_ppf(float p, float mean, float shape) {
     if (!(mean > 0.0f) || !(shape > 0.0f) || isnan(p) || p < 0.0f || p > 1.0f) return NAN;
     if (p <= 0.0f) return 0.0f;
@@ -1090,8 +1091,12 @@ inline float inverse_gaussian_ppf(float p, float mean, float shape) {
         if (isinf(high)) return INFINITY;
     }
 
+    // As on the host: a Newton step must also halve the one before last, since
+    // in the left tail each one gains only a factor of e in probability.
     float guess = 0.5f * (low + high);
-    for (uint i = 0; i < 30u; ++i) {
+    float before_last = high - low;
+    float last = before_last;
+    for (uint i = 0; i < 128u; ++i) {
         float error = inverse_gaussian_cdf(guess, mean, shape) - p;
         if (error > 0.0f) {
             high = guess;
@@ -1100,10 +1105,13 @@ inline float inverse_gaussian_ppf(float p, float mean, float shape) {
         }
         float density = inverse_gaussian_pdf(guess, mean, shape);
         float step = density > 0.0f ? guess - error / density : NAN;
-        float next = (isfinite(step) && step > low && step < high)
+        bool shrinks = fabs(step - guess) <= 0.5f * before_last;
+        float next = (isfinite(step) && step > low && step < high && shrinks)
             ? step
             : 0.5f * (low + high);
         if (next == guess) break;
+        before_last = last;
+        last = fabs(next - guess);
         guess = next;
     }
     return guess;

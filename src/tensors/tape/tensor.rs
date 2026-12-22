@@ -39,6 +39,13 @@ fn sum_to_shape<E: Real, B: Kernels<E>>(gradient: &Tensor<E, B>, shape: &[usize]
 /// The axes a reduction folds, resolved against `shape` — which the forward
 /// reduction has already checked — the shape its result has with them kept at
 /// extent `1`, and how many elements each slice holds.
+/// One where `values` is zero and zero elsewhere.
+fn zeros_of<E: Real, B: Kernels<E>>(values: &Tensor<E, B>) -> Tensor<E, B> {
+    let below = values.compare_scalar(E::zero(), Compare::LessEqual, false);
+    let above = values.compare_scalar(E::zero(), Compare::GreaterEqual, false);
+    below.elementwise(&above, BinaryOp::Mul)
+}
+
 fn folding(axes: &impl Axes, shape: &[usize]) -> (Vec<usize>, Vec<usize>, usize) {
     let folded = axes
         .resolve_axes(shape.len())
@@ -174,14 +181,20 @@ impl<'t, B: Kernels<E>, E: Real> TensorVar<'t, B, E> {
         let (base, power) = (self.node.clone(), exponent.node.clone());
         self.record(value, move |adjoint| {
             let (a, b) = (base.value(), power.value());
-            let lowered = b.with_scalar(E::one(), BinaryOp::Sub, false);
+            // `b·a^(b−1)` is zero where `b` is, even at `a = 0`: raise to zero
+            // there rather than to −1.
+            let lowered = b
+                .with_scalar(E::one(), BinaryOp::Sub, false)
+                .elementwise(&zeros_of(b), BinaryOp::Add);
             let slope = a.power(&lowered).elementwise(b, BinaryOp::Mul);
             let base_adjoint = adjoint.elementwise(&slope, BinaryOp::Mul);
             base.accumulate(sum_to_shape(&base_adjoint, a.shape()));
 
-            let growth = a
-                .power(b)
-                .elementwise(&a.unary(Analytic::Ln), BinaryOp::Mul);
+            // `a^b·ln a` tends to zero with `a`, so take `ln 1` there.
+            let logarithm = a
+                .elementwise(&zeros_of(a), BinaryOp::Add)
+                .unary(Analytic::Ln);
+            let growth = a.power(b).elementwise(&logarithm, BinaryOp::Mul);
             let power_adjoint = adjoint.elementwise(&growth, BinaryOp::Mul);
             power.accumulate(sum_to_shape(&power_adjoint, b.shape()));
         })
@@ -197,6 +210,8 @@ impl<'t, B: Kernels<E>, E: Real> TensorVar<'t, B, E> {
             let slope = if scalar_left {
                 x.power_scalar(scalar, true)
                     .scale(Analytic::Ln.value(scalar))
+            } else if scalar.is_zero() {
+                x.zeros_like()
             } else {
                 x.power_scalar(scalar - E::one(), false).scale(scalar)
             };

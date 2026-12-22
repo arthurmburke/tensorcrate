@@ -187,7 +187,7 @@ benchmarks. See [performance notes](docs/fem-performance.md).
 ## Small geometry and integration
 
 `geometry::{Vec2, Vec3, Mat2, Mat3}` are aliases for stack-allocated
-`SmallVector<T, N>` and `SmallMatrix<T, R, C>` values. The default type is
+`DenseVector<T, N>` and `DenseMatrix<T, R, C>` values. The default type is
 `f64`. Their algebra supports real, complex and dual coefficients where
 appropriate. They implement the shared algebraic traits for references;
 `prelude::*` also brings `Cross` into scope. `SmallLu` provides reusable

@@ -440,11 +440,11 @@ impl FastExponent {
     /// exactly.
     fn of(exponent: f64) -> Option<Self> {
         Some(match exponent {
-            e if e == 0.0 => Self::Zero,
-            e if e == 1.0 => Self::One,
-            e if e == 2.0 => Self::Square,
-            e if e == 0.5 => Self::Root,
-            e if e == -1.0 => Self::Reciprocal,
+            0.0 => Self::Zero,
+            1.0 => Self::One,
+            2.0 => Self::Square,
+            0.5 => Self::Root,
+            -1.0 => Self::Reciprocal,
             _ => return None,
         })
     }

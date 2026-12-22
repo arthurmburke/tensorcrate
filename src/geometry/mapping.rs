@@ -1,4 +1,4 @@
-use super::{QuadratureRule, DenseMatrix, DenseVector};
+use super::{DenseMatrix, DenseVector, QuadratureRule};
 use crate::{errors::Error, numbers::Real};
 
 /// A constant nonsingular Jacobian. Differential mappings preserve its signed

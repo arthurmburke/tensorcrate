@@ -65,7 +65,8 @@ use crate::tensors::{BinaryOp, Compare, Kernels, Ordered, Reduce, SortOrder, Vec
 ///
 /// # Panics
 ///
-/// If `values` is longer than the element type can index.
+/// If `values` is longer than the element type can index, or if `cap` is
+/// negative or NaN, which describes no feasible set.
 #[track_caller]
 pub fn project_onto_capped_simplex<T: Real, B: Kernels<T>>(
     values: &Vector<T, B>,
@@ -76,6 +77,10 @@ pub fn project_onto_capped_simplex<T: Real, B: Kernels<T>>(
         len as f64 <= 2.0 / T::epsilon().into_f64(),
         "project_onto_capped_simplex: {len} elements exceed the integers this element type \
          represents exactly"
+    );
+    assert!(
+        cap >= T::zero(),
+        "project_onto_capped_simplex: the cap is negative or NaN"
     );
     // Clipping alone is the projection when the budget is not binding.
     let clamped = values.max_scalar(T::zero());
@@ -155,6 +160,21 @@ pub fn project_onto_ball<T: Real, B: Kernels<T>>(values: &Vector<T, B>, radius: 
     let norm = B::vector_elementwise(values, values, BinaryOp::Mul)
         .sum()
         .sqrt();
+    if norm.is_infinite() {
+        // The squares overflowed, which in `f16` takes only an entry of 256.
+        // Divide by the largest magnitude first.
+        let largest = values.reduce(Reduce::Max).max(-values.reduce(Reduce::Min));
+        if largest.is_finite() {
+            let unit = B::vector_broadcast(values, largest, BinaryOp::Div, false);
+            let norm = B::vector_elementwise(&unit, &unit, BinaryOp::Mul)
+                .sum()
+                .sqrt();
+            if norm <= radius / largest {
+                return values.to_backend::<B>();
+            }
+            return B::vector_broadcast(&unit, radius / norm, BinaryOp::Mul, false);
+        }
+    }
     if norm <= radius {
         return values.to_backend::<B>();
     }

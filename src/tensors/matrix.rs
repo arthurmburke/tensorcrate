@@ -777,16 +777,28 @@ impl<T: Coefficient> Matrix<T, Host> {
         let mut negate = false;
 
         for k in 0..n - 1 {
-            if m[at(k, k)].is_zero() {
-                match (k + 1..n).find(|&p| !m[at(p, k)].is_zero()) {
-                    Some(p) => {
-                        for j in 0..n {
-                            m.swap(at(k, j), at(p, j));
-                        }
-                        negate = !negate;
+            // Exact types take the first nonzero pivot. Types that round take
+            // the largest, or the division below amplifies the rounding.
+            let mut candidates = (k..n).filter(|&p| !m[at(p, k)].is_zero());
+            let Some(first) = candidates.next() else {
+                return T::zero();
+            };
+            let pivot = if T::supports_fractional_division() {
+                candidates.fold(first, |best, p| {
+                    if m[at(p, k)].magnitude() > m[at(best, k)].magnitude() {
+                        p
+                    } else {
+                        best
                     }
-                    None => return T::zero(),
+                })
+            } else {
+                first
+            };
+            if pivot != k {
+                for j in 0..n {
+                    m.swap(at(k, j), at(pivot, j));
                 }
+                negate = !negate;
             }
             for i in k + 1..n {
                 for j in k + 1..n {
@@ -834,7 +846,8 @@ impl<T: Coefficient> Matrix<T, Host> {
                         .unwrap_or(Ordering::Equal)
                 })
                 .expect("col < n, so the range is non-empty");
-            if a[at(pivot, col)].is_zero() {
+            // By magnitude: a dual pivot with a zero real part cannot be divided by.
+            if a[at(pivot, col)].magnitude() == 0.0 {
                 return Err(Error::Singular);
             }
             if pivot != col {

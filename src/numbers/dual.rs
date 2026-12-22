@@ -173,8 +173,9 @@ impl<T: Coefficient> Coefficient for Dual<T> {
         Dual::constant(self.real.trunc_div(rhs.real))
     }
 
+    /// Rounding is locally constant, so it carries no `ε` part.
     fn round(self) -> Self {
-        Dual::new(self.real.round(), self.dual.round())
+        Dual::constant(self.real.round())
     }
 
     /// The infinitesimal part does not affect magnitude.
@@ -315,11 +316,20 @@ impl<T: Float> Power for Dual<T> {
     /// `(a + bε)^(c + dε)`. Via `x^y = exp(y·ln x)`, the real part is `a^c` and
     /// the `ε` part is `c·a^(c−1)·b + a^c·ln(a)·d` — so a constant exponent gives
     /// the power rule and a constant base gives the exponential rule.
+    ///
+    /// A zero tangent contributes nothing, even where its coefficient is not
+    /// finite: `d/dx x²` is defined at `x ≤ 0`, where `ln x` is not.
     fn power(self, exponent: Dual<T>) -> Dual<T> {
         let (a, b) = (self.real, self.dual);
         let (c, d) = (exponent.real, exponent.dual);
         let real = a.powf(c);
-        let dual = c * a.powf(c - T::one()) * b + real * a.ln() * d;
+        let mut dual = T::zero();
+        if !b.is_zero() && !c.is_zero() {
+            dual = dual + c * a.powf(c - T::one()) * b;
+        }
+        if !d.is_zero() {
+            dual = dual + real * a.ln() * d;
+        }
         Dual::new(real, dual)
     }
 }
@@ -451,11 +461,20 @@ impl<T: Float + Coefficient> Power for Dual<Complex<T>> {
     /// `(a + bε)^(c + dε)`. Via `x^y = exp(y·ln x)`, the real part is `a^c` and
     /// the `ε` part is `c·a^(c−1)·b + a^c·ln(a)·d` — so a constant exponent gives
     /// the power rule and a constant base gives the exponential rule.
+    ///
+    /// A zero tangent contributes nothing, even where its coefficient is not
+    /// finite: `d/dx x²` is defined at `x ≤ 0`, where `ln x` is not.
     fn power(self, exponent: Dual<Complex<T>>) -> Dual<Complex<T>> {
         let (a, b) = (self.real, self.dual);
         let (c, d) = (exponent.real, exponent.dual);
         let real = a.power(c);
-        let dual = c * a.power(c - Complex::<T>::one()) * b + real * a.ln() * d;
+        let mut dual = Complex::<T>::zero();
+        if !b.is_zero() && !c.is_zero() {
+            dual = dual + c * a.power(c - Complex::<T>::one()) * b;
+        }
+        if !d.is_zero() {
+            dual = dual + real * a.ln() * d;
+        }
         Dual::new(real, dual)
     }
 }

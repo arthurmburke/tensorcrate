@@ -6,7 +6,7 @@ mod small;
 
 pub use mapping::{AffineSimplex, Jacobian, Triangle3};
 pub use quadrature::QuadratureRule;
-pub use small::{SmallLu, DenseMatrix, DenseVector};
+pub use small::{DenseMatrix, DenseVector, SmallLu};
 
 pub type Vec2<T = f64> = DenseVector<T, 2>;
 pub type Vec3<T = f64> = DenseVector<T, 3>;

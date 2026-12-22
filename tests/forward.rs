@@ -10,10 +10,12 @@
 //!    they run the same code over different memory.
 
 use tensorcrate::numbers::Dual;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+use tensorcrate::tensors::Analytic;
 use tensorcrate::tensors::dual::{
     DualMatrix, DualVector, gradient, gradient_wrt_matrix, jacobian, jacobian_wrt_matrix,
 };
-use tensorcrate::tensors::{Analytic, BinaryOp, Host, Kernels, Matrix, Vector};
+use tensorcrate::tensors::{BinaryOp, Host, Kernels, Matrix, Vector};
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
 use tensorcrate::tensors::Metal;

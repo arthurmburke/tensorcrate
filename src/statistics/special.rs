@@ -379,7 +379,7 @@ pub fn inverse_gaussian_pdf(x: f64, mean: f64, shape: f64) -> f64 {
     if !positive(mean) || !positive(shape) {
         return f64::NAN;
     }
-    if x <= 0.0 {
+    if x <= 0.0 || x == f64::INFINITY {
         return 0.0;
     }
     let deviation = x - mean;
@@ -398,8 +398,14 @@ pub fn inverse_gaussian_cdf(x: f64, mean: f64, shape: f64) -> f64 {
     if !positive(mean) || !positive(shape) {
         return f64::NAN;
     }
+    if x.is_nan() {
+        return f64::NAN;
+    }
     if x <= 0.0 {
         return 0.0;
+    }
+    if x == f64::INFINITY {
+        return 1.0;
     }
     let scale = (shape / x).sqrt();
     let ratio = x / mean;
@@ -417,6 +423,11 @@ pub fn inverse_gaussian_cdf(x: f64, mean: f64, shape: f64) -> f64 {
 /// density is zero at the origin and vanishingly small in the right tail, so an
 /// unguarded Newton step from a bad start walks off to infinity or backwards
 /// through zero.
+///
+/// Staying inside the bracket is not enough on its own. In the left tail the
+/// distribution function falls off like `exp(−λ/2x)`, so each Newton step gains
+/// only one factor of `e` in probability. A step must therefore also be at most
+/// half the one before last, or the bracket is bisected instead.
 pub fn inverse_gaussian_ppf(p: f64, mean: f64, shape: f64) -> f64 {
     if !positive(mean) || !positive(shape) || p.is_nan() || !(0.0..=1.0).contains(&p) {
         return f64::NAN;
@@ -442,11 +453,10 @@ pub fn inverse_gaussian_ppf(p: f64, mean: f64, shape: f64) -> f64 {
     }
     let mut guess = 0.5 * (low + high);
 
-    // Sixty passes is far more than the quadratic phase needs and still bounds
-    // the worst case: even if every step degenerates to a bisection, the
-    // bracket has been halved sixty times, which is finer than the doubles in
-    // it can distinguish.
-    for _ in 0..60 {
+    // The steps at least halve every second pass, so this bound leaves room for
+    // quantiles many orders of magnitude below the mean.
+    let (mut before_last, mut last) = (high - low, high - low);
+    for _ in 0..256 {
         let error = inverse_gaussian_cdf(guess, mean, shape) - p;
         if error > 0.0 {
             high = guess;
@@ -460,7 +470,8 @@ pub fn inverse_gaussian_ppf(p: f64, mean: f64, shape: f64) -> f64 {
         } else {
             f64::NAN
         };
-        let next = if step.is_finite() && step > low && step < high {
+        let shrinks = (step - guess).abs() <= 0.5 * before_last;
+        let next = if step.is_finite() && step > low && step < high && shrinks {
             step
         } else {
             0.5 * (low + high)
@@ -469,6 +480,7 @@ pub fn inverse_gaussian_ppf(p: f64, mean: f64, shape: f64) -> f64 {
         if next == guess {
             break;
         }
+        (before_last, last) = (last, (next - guess).abs());
         guess = next;
     }
     guess

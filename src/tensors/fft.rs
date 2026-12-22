@@ -92,6 +92,21 @@ fn cast<T: NumCast>(value: impl NumCast) -> T {
     NumCast::from(value).expect("usize and f64 Fourier constants fit supported float types")
 }
 
+/// The twiddles of the radix-2 stage of length `len`: calls `put` with each
+/// offset `o` below `len / 2` and the parts of `exp(direction·i·τ·o/len)`.
+///
+/// The recurrence multiplies its rounding error along the whole stage, so it
+/// runs in `f64` for every element type. In `f32` a transform of 2¹⁶ points
+/// kept under four digits.
+pub(crate) fn stage_twiddles(len: usize, direction: f64, mut put: impl FnMut(usize, f64, f64)) {
+    let (sin, cos) = (direction * std::f64::consts::TAU / len as f64).sin_cos();
+    let (mut real, mut im) = (1.0, 0.0);
+    for offset in 0..len / 2 {
+        put(offset, real, im);
+        (real, im) = (real * cos - im * sin, real * sin + im * cos);
+    }
+}
+
 fn radix2_fft<T: Float + Coefficient>(output: &mut [Complex<T>], inverse: bool) {
     let n = output.len();
 
@@ -110,27 +125,19 @@ fn radix2_fft<T: Float + Coefficient>(output: &mut [Complex<T>], inverse: bool) 
         }
     }
 
-    let direction = if inverse {
-        <T as num_traits::One>::one()
-    } else {
-        -<T as num_traits::One>::one()
-    };
-    let tau = cast::<T>(std::f64::consts::TAU);
+    let direction = if inverse { 1.0 } else { -1.0 };
+    let mut twiddles = vec![Complex::<T>::constant(<T as num_traits::Zero>::zero()); n / 2];
     let mut len = 2;
     while len <= n {
-        let angle = direction * tau / cast::<T>(len);
-        let step = Complex::new(angle.cos(), angle.sin());
+        stage_twiddles(len, direction, |offset, real, im| {
+            twiddles[offset] = Complex::new(cast(real), cast(im));
+        });
         for start in (0..n).step_by(len) {
-            let mut twiddle = Complex::new(
-                <T as num_traits::One>::one(),
-                <T as num_traits::Zero>::zero(),
-            );
             for offset in 0..len / 2 {
                 let even = output[start + offset];
-                let odd = output[start + offset + len / 2] * twiddle;
+                let odd = output[start + offset + len / 2] * twiddles[offset];
                 output[start + offset] = even + odd;
                 output[start + offset + len / 2] = even - odd;
-                twiddle = twiddle * step;
             }
         }
         len *= 2;
