@@ -8,21 +8,18 @@ use objc2_metal::MTLComputePipelineState;
 use crate::tensors::backend::{Region, Strided};
 use crate::tensors::kernels::{AxisReduction, Pairwise};
 use crate::tensors::layout::{Split, contiguous_strides};
-use crate::tensors::{
-    Analytic, Axis, BinaryOp, Compare, Family, Reduce, SortOrder, Statistic, Transposed,
-};
+use crate::tensors::{Analytic, Axis, BinaryOp, Compare, Family, Reduce, Statistic, Transposed};
 
 use super::MetalElement;
 use super::buffer::MetalBuffer;
 use super::device::{Gpu, Operands, Pipeline, Tile, with_gpu};
 use super::encode::{
-    BinaryLayout, Folding, REDUCE_GROUP, ReduceLayout, StridedLayout, encode_axis_distribution,
-    encode_axis_moments, encode_axis_reduce, encode_bitonic_stage, encode_broadcast, encode_clamp,
-    encode_compare, encode_compare_scalar, encode_convert, encode_correlate, encode_deviation,
-    encode_distribution, encode_elementwise, encode_fft, encode_flip, encode_gemm, encode_matmul,
-    encode_matvec, encode_pad, encode_power, encode_power_scalar, encode_reduce, encode_scan,
-    encode_sort_prepare, encode_strided_binary, encode_strided_copy, encode_transpose,
-    encode_unary, encode_unary_dual, encode_vecmat, vecmat_bands,
+    BinaryLayout, Folding, ReduceLayout, StridedLayout, encode_axis_distribution,
+    encode_axis_moments, encode_axis_reduce, encode_broadcast, encode_clamp, encode_compare,
+    encode_compare_scalar, encode_correlate, encode_distribution, encode_elementwise, encode_flip,
+    encode_gemm, encode_matmul, encode_matvec, encode_pad, encode_power, encode_power_scalar,
+    encode_strided_binary, encode_strided_copy, encode_transpose, encode_unary, encode_unary_dual,
+    encode_vecmat, vecmat_bands,
 };
 
 /// The strided copies. They move bits, so they are defined for every element
@@ -470,168 +467,6 @@ impl<T: MetalElement> MetalBuffer<T> {
         Some(output)
     }
 
-    /// Fold the whole buffer to one value with a tree reduction.
-    ///
-    /// Each round folds `REDUCE_GROUP` values per threadgroup, so the length
-    /// falls by that factor per dispatch — three rounds for a million elements.
-    /// The answer has to come back to the CPU, so this is one of the few
-    /// operations that ends in a synchronization rather than leaving work
-    /// queued.
-    ///
-    /// The fold runs in `f32` whatever `T` is, and the `f32` total is what
-    /// comes back: rounding it to `T` is the caller's one rounding, and a mean
-    /// or a variance built from it should use the unrounded value.
-    pub fn reduce(&self, op: Reduce) -> Option<f32> {
-        if self.len == 0 {
-            return Some(op.identity());
-        }
-        if self.len == 1 {
-            return Some(self.as_slice()[0].into_f64() as f32);
-        }
-
-        // Ping-pong between two `f32` scratch buffers: a round reads one and
-        // writes the (much shorter) other. Only the first round reads `T`.
-        let mut groups = self.len.div_ceil(REDUCE_GROUP);
-        let mut front = MetalBuffer::<f32>::allocate(groups)?;
-        with_gpu(|gpu| encode_reduce::<T>(gpu, &self.raw, &front.raw, self.len, groups, op))?;
-        let mut count = groups;
-        if count == 1 {
-            return Some(front.as_slice()[0]);
-        }
-
-        let mut back = MetalBuffer::<f32>::allocate(count.div_ceil(REDUCE_GROUP))?;
-        while count > 1 {
-            groups = count.div_ceil(REDUCE_GROUP);
-            with_gpu(|gpu| encode_reduce::<f32>(gpu, &front.raw, &back.raw, count, groups, op))?;
-            std::mem::swap(&mut front, &mut back);
-            count = groups;
-        }
-        Some(front.as_slice()[0])
-    }
-
-    /// Inclusive prefix sum, `log2(len)` dispatches deep.
-    ///
-    /// Every sweep reads one buffer and writes the other, so the two allocations
-    /// alternate and the result is whichever one the last sweep wrote. The
-    /// additions land in a different order from the CPU's running total, which
-    /// is a rounding difference rather than a disagreement.
-    ///
-    /// The running totals are `f32`: a 16-bit buffer is widened into an `f32`
-    /// one, scanned there, and each total rounds to `T` once on the way back.
-    pub fn prefix_sum(&self) -> Option<Self> {
-        if self.len <= 1 {
-            return Self::from_slice(self.as_slice());
-        }
-        let mut front = MetalBuffer::<f32>::allocate(self.len)?;
-        with_gpu(|gpu| {
-            encode_convert(
-                gpu,
-                &gpu.kernels::<T>().widen,
-                &self.raw,
-                &front.raw,
-                self.len,
-            )
-        })?;
-        let mut back = MetalBuffer::<f32>::allocate(self.len)?;
-        let mut offset = 1;
-        while offset < self.len {
-            with_gpu(|gpu| encode_scan(gpu, &front.raw, &back.raw, self.len, offset))?;
-            std::mem::swap(&mut front, &mut back);
-            offset *= 2;
-        }
-        let output = Self::allocate(self.len)?;
-        with_gpu(|gpu| {
-            encode_convert(
-                gpu,
-                &gpu.kernels::<T>().narrow,
-                &front.raw,
-                &output.raw,
-                self.len,
-            )
-        })?;
-        Some(output)
-    }
-
-    /// Sort the elements in IEEE total order, on the GPU.
-    ///
-    /// A bitonic sort: `log²` stages of compare-exchange over a power-of-two
-    /// buffer, each stage one dispatch. The input is padded up to that length
-    /// with a value that sorts to the far end, so trimming the tail afterwards
-    /// leaves exactly the input's elements. The shader compares monotone
-    /// integer keys rather than the floats themselves, which is what makes the
-    /// result identical to a CPU total-order sort (`f32::total_cmp`, or the
-    /// 16-bit types' own) rather than merely similar: NaNs and `−0.0` land where
-    /// the total order puts them instead of wherever an unordered
-    /// compare-exchange left them.
-    pub fn sort(&self, order: SortOrder) -> Option<Self> {
-        if self.len <= 1 {
-            return Self::from_slice(self.as_slice());
-        }
-        let padded = self.len.checked_next_power_of_two()?;
-        let ascending = order == SortOrder::Ascending;
-        let padding = T::sort_padding(ascending);
-
-        let buffer = Self::allocate(padded)?;
-        with_gpu(|gpu| {
-            encode_sort_prepare::<T>(gpu, &self.raw, &buffer.raw, padded, self.len, padding)?;
-            let mut block = 2;
-            while block <= padded {
-                let mut stride = block / 2;
-                while stride > 0 {
-                    encode_bitonic_stage::<T>(gpu, &buffer.raw, padded, block, stride, ascending)?;
-                    stride /= 2;
-                }
-                block *= 2;
-            }
-            Some(())
-        })?;
-
-        if padded == self.len {
-            return Some(buffer);
-        }
-        // Trim the padding. The values are in shared memory, so this reads the
-        // sorted prefix in place rather than downloading it.
-        Self::from_slice(&buffer.as_slice()[..self.len])
-    }
-
-    /// `Σ(xᵢ − mean)²` over the whole buffer.
-    ///
-    /// The first round is its own kernel, which forms and squares each
-    /// deviation as it reads the value; every round after it is the ordinary
-    /// summing reduction over the partials. So the buffer is read once, not
-    /// once to write an elementwise result and again to fold it.
-    ///
-    /// Like [`reduce`](Self::reduce), this accumulates in `f32` and returns the
-    /// unrounded `f32` sum; `mean` is the unrounded `f32` mean.
-    pub fn sum_squared_deviations(&self, mean: f32) -> Option<f32> {
-        if self.len == 0 {
-            return Some(0.0);
-        }
-        if self.len == 1 {
-            let deviation = self.as_slice()[0].into_f64() as f32 - mean;
-            return Some(deviation * deviation);
-        }
-
-        let mut groups = self.len.div_ceil(REDUCE_GROUP);
-        let mut front = MetalBuffer::<f32>::allocate(groups)?;
-        with_gpu(|gpu| encode_deviation::<T>(gpu, &self.raw, &front.raw, self.len, groups, mean))?;
-        let mut count = groups;
-        if count == 1 {
-            return Some(front.as_slice()[0]);
-        }
-
-        let mut back = MetalBuffer::<f32>::allocate(count.div_ceil(REDUCE_GROUP))?;
-        while count > 1 {
-            groups = count.div_ceil(REDUCE_GROUP);
-            with_gpu(|gpu| {
-                encode_reduce::<f32>(gpu, &front.raw, &back.raw, count, groups, Reduce::Sum)
-            })?;
-            std::mem::swap(&mut front, &mut back);
-            count = groups;
-        }
-        Some(front.as_slice()[0])
-    }
-
     /// One mean and one `Σ(xᵢ − mean)²` per row or per column of a
     /// `rows × cols` matrix, as `(means, deviations)`.
     ///
@@ -748,35 +583,6 @@ impl<T: MetalElement> MetalBuffer<T> {
                 )
             })?;
         }
-        Some(output)
-    }
-}
-
-impl MetalBuffer<f32> {
-    /// Radix-2 FFT over interleaved complex values. The layout is
-    /// `[real0, imag0, real1, imag1, ...]`.
-    pub fn fft(&self) -> Option<Self> {
-        self.fourier_transform(false)
-    }
-
-    /// Normalized inverse radix-2 FFT over interleaved complex values.
-    pub fn ifft(&self) -> Option<Self> {
-        self.fourier_transform(true)
-    }
-
-    fn fourier_transform(&self, inverse: bool) -> Option<Self> {
-        if !self.len.is_multiple_of(2) {
-            return None;
-        }
-        let count = self.len / 2;
-        if count == 0 {
-            return Self::from_slice(&[]);
-        }
-        if !count.is_power_of_two() || count > u32::MAX as usize {
-            return None;
-        }
-        let output = Self::allocate(self.len)?;
-        with_gpu(|gpu| encode_fft(gpu, &self.raw, &output.raw, count, inverse))?;
         Some(output)
     }
 }

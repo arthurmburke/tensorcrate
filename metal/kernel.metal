@@ -3,11 +3,10 @@
 #include "krylov.metal"
 
 #define TILE 16
-#define REDUCE_GROUP 256
 
 // Every typed kernel below is a template over its element type, instantiated
 // once per type the `Metal` backend computes in. The host picks the pipeline by
-// appending the suffix: `elementwise_f16`, `reduce_partial_bf16`, …
+// appending the suffix: `elementwise_f16`, `fold_units_bf16`, …
 //
 // Arithmetic runs in the element type itself — `half` and `bfloat` operators
 // round every result to that type, exactly as the host's `f16`/`bf16` do. The
@@ -210,35 +209,53 @@ struct StridedLayout {
     uint target_strides[6];
 };
 
-// One element of a strided copy per thread, `i` counting the shape in
-// row-major order: a view, a permutation, a slice, a broadcast or one block of
-// a concatenation, read from one layout and written to another. It moves bits,
-// so it is exact for every type and is instantiated by element width rather
-// than element type — an index tensor copies through the same kernel.
+// Where a layout puts the element a thread of a strided kernel handles. The
+// grid is the innermost axis by the next by all those outside them, so only a
+// layout of four or more axes, few of which are left once `coalesce` has run,
+// divides to find its coordinates.
+inline uint2 strided_at(
+    uint3 at, uint rank, constant uint* shape, constant uint* a, constant uint* b)
+{
+    uint2 place = 0;
+    if (rank > 0) {
+        place += at.x * uint2(a[rank - 1], b[rank - 1]);
+    }
+    if (rank > 1) {
+        place += at.y * uint2(a[rank - 2], b[rank - 2]);
+    }
+    if (rank > 2) {
+        uint rest = at.z;
+        for (uint k = rank - 3; k > 0; k--) {
+            uint outer = rest / shape[k];
+            place += (rest - outer * shape[k]) * uint2(a[k], b[k]);
+            rest = outer;
+        }
+        place += rest * uint2(a[0], b[0]);
+    }
+    return place;
+}
+
+// One element of a strided copy per thread: a view, a permutation, a slice, a
+// broadcast or one block of a concatenation, read from one layout and written
+// to another. It moves bits, so it is exact for every type and is instantiated
+// by element width rather than element type — an index tensor copies through
+// the same kernel.
 template <typename T>
 kernel void strided_copy(
     device const T* source           [[buffer(0)]],
     device T* target                 [[buffer(1)]],
     constant StridedLayout& layout   [[buffer(2)]],
-    uint i [[thread_position_in_grid]])
+    uint3 at [[thread_position_in_grid]])
 {
-    uint from = layout.source_offset;
-    uint to = layout.target_offset;
-    uint rest = i;
-    for (uint k = layout.rank; k-- > 0;) {
-        uint extent = layout.shape[k];
-        uint coordinate = rest % extent;
-        rest /= extent;
-        from += coordinate * layout.source_strides[k];
-        to += coordinate * layout.target_strides[k];
-    }
-    target[to] = source[from];
+    uint2 place = strided_at(
+        at, layout.rank, layout.shape, layout.source_strides, layout.target_strides);
+    target[layout.target_offset + place.y] = source[layout.source_offset + place.x];
 }
 
 #define FOR_EACH_WIDTH(M) M(uchar, x8) M(ushort, x16) M(uint, x32) M(ulong, x64) M(uint4, x128)
 #define INSTANTIATE_STRIDED(T, S)                                              \
 template [[host_name("strided_copy_" #S)]] kernel void strided_copy<T>(        \
-    device const T*, device T*, constant StridedLayout&, uint);
+    device const T*, device T*, constant StridedLayout&, uint3);
 FOR_EACH_WIDTH(INSTANTIATE_STRIDED)
 
 // `+ - * /` in the element type. There is no remainder kernel; the host keeps
@@ -376,14 +393,6 @@ template [[host_name("clamp_values_" #S)]] kernel void clamp_values<T>(        \
     device const T*, device T*, constant float&, constant float&, uint);
 FOR_EACH_ELEMENT(INSTANTIATE_CLAMP)
 
-inline float reduce_values(ReduceOp op, float a, float b) {
-    switch (op) {
-        case ReduceOp::Sum: return a + b;
-        case ReduceOp::Min: return fmin(a, b);
-        default: return fmax(a, b);
-    }
-}
-
 inline float reduce_identity(ReduceOp op) {
     switch (op) {
         case ReduceOp::Sum: return 0.0f;
@@ -392,160 +401,8 @@ inline float reduce_identity(ReduceOp op) {
     }
 }
 
-// One round of a tree reduction: each threadgroup folds its own slice and writes
-// a single partial, so the host re-dispatches over the partials until one value
-// is left. Threads past the end read the identity, which is why the fold has to
-// be over an associative operation with one.
-//
-// Dispatched as whole threadgroups (never `dispatchThreads`): every thread in a
-// group must reach the barriers, and a ragged final group would not.
-//
-// The fold is always in `float`. The first round reads the tensor's own element
-// type; every later round reads the `float` partials, through the `_f32`
-// instance.
-template <typename T>
-kernel void reduce_partial(
-    device const T* input      [[buffer(0)]],
-    device float* partials     [[buffer(1)]],
-    constant uint& count       [[buffer(2)]],
-    constant ReduceOp& op      [[buffer(3)]],
-    uint gid   [[thread_position_in_grid]],
-    uint tid   [[thread_position_in_threadgroup]],
-    uint group [[threadgroup_position_in_grid]],
-    uint width [[threads_per_threadgroup]])
-{
-    threadgroup float scratch[REDUCE_GROUP];
-    scratch[tid] = gid < count ? float(input[gid]) : reduce_identity(op);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    for (uint stride = width / 2; stride > 0; stride >>= 1) {
-        if (tid < stride) {
-            scratch[tid] = reduce_values(op, scratch[tid], scratch[tid + stride]);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    if (tid == 0) {
-        partials[group] = scratch[0];
-    }
-}
-
-#define INSTANTIATE_REDUCE(T, S)                                               \
-template [[host_name("reduce_partial_" #S)]] kernel void reduce_partial<T>(    \
-    device const T*, device float*, constant uint&, constant ReduceOp&,        \
-    uint, uint, uint, uint);
-FOR_EACH_ELEMENT(INSTANTIATE_REDUCE)
-
-// Conversions into and out of the `float` accumulator, for the operations that
-// need a whole `float` buffer: the prefix sum scans in `float` and rounds each
-// running total once on the way back.
-template <typename T>
-kernel void widen(
-    device const T* input [[buffer(0)]],
-    device float* output  [[buffer(1)]],
-    uint i [[thread_position_in_grid]])
-{
-    output[i] = float(input[i]);
-}
-
-template <typename T>
-kernel void narrow(
-    device const float* input [[buffer(0)]],
-    device T* output          [[buffer(1)]],
-    uint i [[thread_position_in_grid]])
-{
-    output[i] = T(input[i]);
-}
-
-#define INSTANTIATE_CONVERT(T, S)                                              \
-template [[host_name("widen_" #S)]] kernel void widen<T>(                      \
-    device const T*, device float*, uint);                                     \
-template [[host_name("narrow_" #S)]] kernel void narrow<T>(                    \
-    device const float*, device T*, uint);
-FOR_EACH_ELEMENT(INSTANTIATE_CONVERT)
-
-// One sweep of an inclusive Hillis–Steele scan, from `input` into `output`. The
-// host runs it for offsets 1, 2, 4, … and swaps the buffers between sweeps: the
-// pass cannot be done in place, since a thread reading `i - offset` would race
-// the thread writing it.
-//
-// `log n` sweeps of `n` adds is more arithmetic than the serial `n`, which is
-// the trade a scan makes to have any parallelism at all.
-//
-// `float` only: a 16-bit tensor is widened first and narrowed after, so the
-// running totals carry `float` precision.
-kernel void scan_step(
-    device const float* input [[buffer(0)]],
-    device float* output      [[buffer(1)]],
-    constant uint& offset     [[buffer(2)]],
-    uint i [[thread_position_in_grid]])
-{
-    output[i] = i >= offset ? input[i] + input[i - offset] : input[i];
-}
-
-// The unsigned key that sorts floats in IEEE total order — the order
-// `f32::total_cmp` gives, and the reason this sort agrees with the CPU one on
-// NaNs and on -0.0 rather than only on ordinary values. Positive floats already
-// compare correctly as integers once the sign bit is set; negative ones need
-// every bit inverted, which both flips the sign bit and reverses the magnitude.
-inline uint sort_key(float value) {
-    uint bits = as_type<uint>(value);
-    return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
-}
-
-// The same key for the 16-bit types, whose sign bit is bit 15.
-inline ushort sort_key_16(ushort bits) {
-    return (bits & 0x8000u) ? ushort(~bits) : ushort(bits | 0x8000u);
-}
-inline ushort sort_key(half value) { return sort_key_16(as_type<ushort>(value)); }
-inline ushort sort_key(bfloat value) { return sort_key_16(as_type<ushort>(value)); }
-
-// Copy into a power-of-two buffer, filling the tail with a value that sorts to
-// the end so the padding trims cleanly afterwards.
-template <typename T>
-kernel void sort_prepare(
-    device const T* input     [[buffer(0)]],
-    device T* output          [[buffer(1)]],
-    constant uint& count      [[buffer(2)]],
-    constant T& padding       [[buffer(3)]],
-    uint i [[thread_position_in_grid]])
-{
-    output[i] = i < count ? input[i] : padding;
-}
-
-#define INSTANTIATE_SORT_PREPARE(T, S)                                         \
-template [[host_name("sort_prepare_" #S)]] kernel void sort_prepare<T>(        \
-    device const T*, device T*, constant uint&, constant T&, uint);
-FOR_EACH_ELEMENT(INSTANTIATE_SORT_PREPARE)
-
-// One compare-exchange stage of a bitonic sort. `block` is the width of the
-// bitonic sequence being merged and `stride` the distance between partners;
-// within a block the direction alternates, which is what builds the next
-// sequence up. Only the lower index of each pair does the work, so the stage's
-// writes are disjoint and need no synchronization beyond the dispatch boundary.
-template <typename T>
-kernel void bitonic_stage(
-    device T* values       [[buffer(0)]],
-    constant uint& block   [[buffer(1)]],
-    constant uint& stride  [[buffer(2)]],
-    constant uint& ascending [[buffer(3)]],
-    uint i [[thread_position_in_grid]])
-{
-    uint partner = i ^ stride;
-    if (partner <= i) return;
-
-    bool up = ((i & block) == 0) == (ascending != 0);
-    T a = values[i];
-    T b = values[partner];
-    if ((sort_key(a) > sort_key(b)) == up) {
-        values[i] = b;
-        values[partner] = a;
-    }
-}
-
-#define INSTANTIATE_BITONIC(T, S)                                              \
-template [[host_name("bitonic_stage_" #S)]] kernel void bitonic_stage<T>(      \
-    device T*, constant uint&, constant uint&, constant uint&, uint);
-FOR_EACH_ELEMENT(INSTANTIATE_BITONIC)
+#include "fold.metal"
+#include "sort.metal"
 
 // Valid cross-correlation: every output element is the window of `input` under
 // `weights`, summed. `flip` reverses the window, which turns cross-correlation
@@ -723,97 +580,9 @@ template [[host_name("unary_dual_" #S)]] kernel void unary_dual<T>(            \
     constant AnalyticOp&, uint);
 FOR_EACH_ELEMENT(INSTANTIATE_UNARY_DUAL)
 
-kernel void fft_bit_reverse(
-    device const float2* input [[buffer(0)]],
-    device float2* output      [[buffer(1)]],
-    constant uint& count       [[buffer(2)]],
-    constant uint& bits        [[buffer(3)]],
-    uint i [[thread_position_in_grid]])
-{
-    if (i >= count) return;
-    uint value = i;
-    uint reversed = 0;
-    for (uint bit = 0; bit < bits; bit++) {
-        reversed = (reversed << 1) | (value & 1);
-        value >>= 1;
-    }
-    output[reversed] = input[i];
-}
+#include "fft.metal"
 
-kernel void fft_stage(
-    device float2* values       [[buffer(0)]],
-    constant uint& count        [[buffer(1)]],
-    constant uint& stage_length [[buffer(2)]],
-    constant uint& inverse      [[buffer(3)]],
-    uint i [[thread_position_in_grid]])
-{
-    // `half` is a type name in MSL, so the span cannot be called that.
-    uint half_length = stage_length / 2;
-    uint butterflies = count / 2;
-    if (i >= butterflies) return;
-
-    uint group = i / half_length;
-    uint offset = i % half_length;
-    uint even_index = group * stage_length + offset;
-    uint odd_index = even_index + half_length;
-
-    float direction = inverse ? 1.0f : -1.0f;
-    float angle = direction * 2.0f * M_PI_F * float(offset) / float(stage_length);
-    float2 twiddle = float2(cos(angle), sin(angle));
-    float2 odd_value = values[odd_index];
-    float2 rotated = float2(
-        odd_value.x * twiddle.x - odd_value.y * twiddle.y,
-        odd_value.y * twiddle.x + odd_value.x * twiddle.y
-    );
-    float2 even_value = values[even_index];
-    float normalization = (inverse && stage_length == count) ? float(count) : 1.0f;
-    values[even_index] = (even_value + rotated) / normalization;
-    values[odd_index] = (even_value - rotated) / normalization;
-}
 // ---- statistics -------------------------------------------------------------
-
-// The second pass of a two-pass variance, fused with the first round of the
-// tree reduction: the deviation is formed and squared as the value is read, so
-// the whole pass costs one traversal rather than an elementwise kernel plus a
-// separate fold. Later rounds are ordinary `reduce_partial` sums over the
-// partials this leaves behind.
-//
-// Dispatched as whole threadgroups, for the reason `reduce_partial` is: every
-// thread has to reach the barriers.
-template <typename T>
-kernel void deviation_partial(
-    device const T* input     [[buffer(0)]],
-    device float* partials    [[buffer(1)]],
-    constant uint& count      [[buffer(2)]],
-    constant float& mean      [[buffer(3)]],
-    uint gid   [[thread_position_in_grid]],
-    uint tid   [[thread_position_in_threadgroup]],
-    uint group [[threadgroup_position_in_grid]],
-    uint width [[threads_per_threadgroup]])
-{
-    threadgroup float scratch[REDUCE_GROUP];
-    // The mean is the unrounded `float` one, so the deviations are measured
-    // from the true centre rather than its 16-bit neighbour.
-    float deviation = gid < count ? float(input[gid]) - mean : 0.0f;
-    scratch[tid] = deviation * deviation;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    for (uint stride = width / 2; stride > 0; stride >>= 1) {
-        if (tid < stride) {
-            scratch[tid] += scratch[tid + stride];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    if (tid == 0) {
-        partials[group] = scratch[0];
-    }
-}
-
-#define INSTANTIATE_DEVIATION(T, S)                                            \
-template [[host_name("deviation_partial_" #S)]] kernel void deviation_partial<T>( \
-    device const T*, device float*, constant uint&, constant float&,           \
-    uint, uint, uint, uint);
-FOR_EACH_ELEMENT(INSTANTIATE_DEVIATION)
 
 // One thread per row or per column, each taking both passes over its own slice.
 //
@@ -1357,20 +1126,13 @@ kernel void strided_binary(
     device const T* B              [[buffer(1)]],
     device T* C                    [[buffer(2)]],
     constant BinaryLayout& layout  [[buffer(3)]],
-    uint i [[thread_position_in_grid]])
+    uint3 at [[thread_position_in_grid]],
+    uint3 grid [[threads_per_grid]])
 {
-    uint a = layout.a_offset;
-    uint b = layout.b_offset;
-    uint rest = i;
-    for (uint k = layout.rank; k-- > 0;) {
-        uint extent = layout.shape[k];
-        uint coordinate = rest % extent;
-        rest /= extent;
-        a += coordinate * layout.a_strides[k];
-        b += coordinate * layout.b_strides[k];
-    }
-    T x = A[a];
-    T y = B[b];
+    uint2 place = strided_at(at, layout.rank, layout.shape, layout.a_strides, layout.b_strides);
+    uint i = at.x + grid.x * (at.y + grid.y * at.z);
+    T x = A[layout.a_offset + place.x];
+    T y = B[layout.b_offset + place.y];
     switch (layout.kind) {
         case 0: C[i] = binary_values(static_cast<BinaryOp>(layout.op), x, y); break;
         case 1: C[i] = compare_values(static_cast<CompareOp>(layout.op), x, y); break;
@@ -1380,7 +1142,7 @@ kernel void strided_binary(
 
 #define INSTANTIATE_STRIDED_BINARY(T, S)                                       \
 template [[host_name("strided_binary_" #S)]] kernel void strided_binary<T>(    \
-    device const T*, device const T*, device T*, constant BinaryLayout&, uint);
+    device const T*, device const T*, device T*, constant BinaryLayout&, uint3, uint3);
 FOR_EACH_ELEMENT(INSTANTIATE_STRIDED_BINARY)
 
 // The layout of an axis reduction, matching `ReduceLayout` in `encode.rs`:
@@ -1402,24 +1164,28 @@ struct ReduceLayout {
     float divisor;  // the variance's
 };
 
-inline uint outer_position(constant ReduceLayout& layout, uint index) {
-    uint at = layout.offset;
-    for (uint k = layout.outer_rank; k-- > 0;) {
-        uint extent = layout.outer_shape[k];
-        at += (index % extent) * layout.outer_strides[k];
-        index /= extent;
+// The offset of element `index`, in row-major order, of a strided layout. The
+// outermost coordinate is what is left, so one axis needs no division.
+inline uint strided_offset(uint index, uint rank, constant uint* shape, constant uint* strides) {
+    if (rank == 0) {
+        return 0;
     }
-    return at;
+    uint at = 0;
+    for (uint k = rank - 1; k > 0; k--) {
+        uint outer = index / shape[k];
+        at += (index - outer * shape[k]) * strides[k];
+        index = outer;
+    }
+    return at + index * strides[0];
+}
+
+inline uint outer_position(constant ReduceLayout& layout, uint index) {
+    return layout.offset
+        + strided_offset(index, layout.outer_rank, layout.outer_shape, layout.outer_strides);
 }
 
 inline uint inner_position(constant ReduceLayout& layout, uint index) {
-    uint at = 0;
-    for (uint k = layout.inner_rank; k-- > 0;) {
-        uint extent = layout.inner_shape[k];
-        at += (index % extent) * layout.inner_strides[k];
-        index /= extent;
-    }
-    return at;
+    return strided_offset(index, layout.inner_rank, layout.inner_shape, layout.inner_strides);
 }
 
 // A NaN test by the bits, which fast math cannot fold away.
@@ -1427,8 +1193,8 @@ inline bool is_nan_bits(float x) {
     return (as_type<uint>(x) & 0x7fffffffu) > 0x7f800000u;
 }
 
-// `reduce_values` with the NaN rule of `Reduce::combine` spelled out rather
-// than left to `fmin`/`fmax` under fast math: a NaN loses to a number.
+// Two values combined under the NaN rule of `Reduce::combine`, spelled out
+// rather than left to `fmin`/`fmax` under fast math: a NaN loses to a number.
 inline float fold_values(ReduceOp op, float total, float x) {
     switch (op) {
         case ReduceOp::Sum: return total + x;

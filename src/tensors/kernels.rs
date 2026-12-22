@@ -2409,10 +2409,9 @@ mod gpu {
 
     /// Both moment passes over one resident allocation.
     ///
-    /// The mean has to reach the CPU before the deviation pass can be encoded
-    /// with it, so this is two dispatched reductions with a synchronization
-    /// between them rather than one fused kernel — the same shape the two-pass
-    /// variance takes everywhere else. `None` means Metal could not execute it.
+    /// The deviation pass takes the mean from the first pass's total on the
+    /// device, so the CPU waits once for both. `None` means Metal could not
+    /// execute it.
     ///
     /// Both passes accumulate in `f32`, and the deviations are measured from
     /// the unrounded `f32` mean; the pair rounds to `T` once, at the end.
@@ -2420,8 +2419,7 @@ mod gpu {
         if len == 0 {
             return None;
         }
-        let mean = storage.reduce(Reduce::Sum)? / len as f32;
-        let deviations = storage.sum_squared_deviations(mean)?;
+        let (mean, deviations) = storage.moments()?;
         Some((
             T::from_f64(f64::from(mean)),
             T::from_f64(f64::from(deviations)),

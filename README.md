@@ -1225,6 +1225,8 @@ step — and compares the ways the crate can run each one:
   elementwise cases the consuming method, which does not;
 - **Host and Metal**: launch latency (waiting after every call), pipelined launches (waiting once
   per batch), and the cost of uploading and downloading around each call;
+- **Metal primitives**: reductions, scans, sorts, FFTs, convolutions and strided copies; see the
+  [performance notes](docs/metal-performance.md).
 - **threads and compilation**: host rows run again on one thread, and Metal fused rows again on the
   bytecode interpreter, to show what splitting across cores and compiling each program buy.
 

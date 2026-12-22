@@ -3,9 +3,9 @@
 
 use crate::tensors::BinaryOp;
 
-use super::buffer::{download, upload};
+use super::buffer::{MetalBuffer, download, upload};
 use super::device::with_gpu;
-use super::encode::{encode_broadcast, encode_elementwise, encode_fft};
+use super::encode::{encode_broadcast, encode_elementwise};
 use super::sync::sync;
 
 /// GPU elementwise `f32` op over two equal-length buffers. `op` is 0=add,
@@ -70,39 +70,13 @@ pub fn broadcast_f32(
     })
 }
 
-/// GPU radix-2 FFT over interleaved complex `f32` values. The input and output
-/// layout is `[real0, imag0, real1, imag1, ...]`.
+/// GPU FFT over a power-of-two count of interleaved complex `f32` values. The
+/// input and output layout is `[real0, imag0, real1, imag1, ...]`.
 pub fn fft_f32_interleaved(input: &[f32]) -> Option<Vec<f32>> {
-    fourier_transform_f32_interleaved(input, false)
+    Some(MetalBuffer::from_slice(input)?.fft()?.to_vec())
 }
 
-/// GPU normalized inverse radix-2 FFT over interleaved complex `f32` values.
+/// GPU normalized inverse of [`fft_f32_interleaved`].
 pub fn ifft_f32_interleaved(input: &[f32]) -> Option<Vec<f32>> {
-    fourier_transform_f32_interleaved(input, true)
-}
-
-pub(super) fn fourier_transform_f32_interleaved(input: &[f32], inverse: bool) -> Option<Vec<f32>> {
-    if !input.len().is_multiple_of(2) {
-        return None;
-    }
-    let count = input.len() / 2;
-    if count == 0 {
-        return Some(Vec::new());
-    }
-    if !count.is_power_of_two() || count > u32::MAX as usize {
-        return None;
-    }
-
-    with_gpu(|gpu| {
-        let (source, values) = (gpu.acquire(input.len() * 4)?, gpu.acquire(input.len() * 4)?);
-        upload(&source, input);
-
-        encode_fft(gpu, &source, &values, count, inverse)?;
-        sync(gpu)?;
-        let out = download(&values, input.len());
-        let mut pool = gpu.pool.borrow_mut();
-        pool.release(source, None);
-        pool.release(values, None);
-        Some(out)
-    })
+    Some(MetalBuffer::from_slice(input)?.ifft()?.to_vec())
 }

@@ -26,10 +26,6 @@ pub(super) const TILE: usize = 16;
 pub(super) const TENSOROPS_TILE_ROWS: usize = 64;
 pub(super) const TENSOROPS_TILE_COLS: usize = 64;
 
-/// Threads per group in the tree reduction; must match `REDUCE_GROUP` in the
-/// shader, which sizes its threadgroup scratch array with it.
-pub(super) const REDUCE_GROUP: usize = 256;
-
 // One argument over clippy's threshold: the kernel takes three shapes and an
 // accumulate flag, and naming them beats packing them into a struct here.
 #[allow(clippy::too_many_arguments)]
@@ -356,7 +352,7 @@ pub(super) fn encode_strided_copy<T>(
             2,
         );
     }
-    dispatch_1d(&encoder, count);
+    dispatch_strided(&encoder, &layout.shape[..layout.rank as usize]);
     queued(gpu, count)
 }
 
@@ -436,7 +432,7 @@ pub(super) fn encode_strided_binary<T: MetalElement>(
         encoder.setBuffer_offset_atIndex(Some(output), 0, 2);
         encoder.setBytes_length_atIndex(NonNull::from(layout).cast(), size_of::<BinaryLayout>(), 3);
     }
-    dispatch_1d(&encoder, count);
+    dispatch_strided(&encoder, &layout.shape[..layout.rank as usize]);
     queued(gpu, count)
 }
 
@@ -669,126 +665,6 @@ pub(super) fn encode_clamp<T: MetalElement>(
     queued(gpu, len)
 }
 
-/// One round of the tree reduction, over `groups` whole threadgroups.
-///
-/// Dispatched by threadgroup rather than by thread: the kernel's barriers
-/// require every thread of a group to arrive, which a ragged final group under
-/// `dispatchThreads` would not do. The threads past `count` read the identity
-/// instead.
-pub(super) fn encode_reduce<T: MetalElement>(
-    gpu: &Gpu,
-    input: &ProtocolObject<dyn MTLBuffer>,
-    output: &ProtocolObject<dyn MTLBuffer>,
-    count: usize,
-    groups: usize,
-    op: Reduce,
-) -> Option<()> {
-    let encoder = compute(gpu)?;
-    let count_u32 = u32::try_from(count).ok()?;
-    encoder.setComputePipelineState(&gpu.kernels::<T>().reduce);
-    unsafe {
-        encoder.setBuffer_offset_atIndex(Some(input), 0, 0);
-        encoder.setBuffer_offset_atIndex(Some(output), 0, 1);
-        encoder.setBytes_length_atIndex(NonNull::from(&count_u32).cast(), 4, 2);
-        encoder.setBytes_length_atIndex(NonNull::from(&op).cast(), size_of::<Reduce>(), 3);
-    }
-    encoder.dispatchThreadgroups_threadsPerThreadgroup(
-        MTLSize {
-            width: groups,
-            height: 1,
-            depth: 1,
-        },
-        MTLSize {
-            width: REDUCE_GROUP,
-            height: 1,
-            depth: 1,
-        },
-    );
-    queued(gpu, count)
-}
-
-/// One elementwise conversion between a typed buffer and an `f32` one —
-/// `pipeline` is a type's `widen` or `narrow`.
-pub(super) fn encode_convert(
-    gpu: &Gpu,
-    pipeline: &ProtocolObject<dyn MTLComputePipelineState>,
-    input: &ProtocolObject<dyn MTLBuffer>,
-    output: &ProtocolObject<dyn MTLBuffer>,
-    len: usize,
-) -> Option<()> {
-    let encoder = compute(gpu)?;
-    encoder.setComputePipelineState(pipeline);
-    unsafe {
-        encoder.setBuffer_offset_atIndex(Some(input), 0, 0);
-        encoder.setBuffer_offset_atIndex(Some(output), 0, 1);
-    }
-    dispatch_1d(&encoder, len);
-    queued(gpu, len)
-}
-
-pub(super) fn encode_scan(
-    gpu: &Gpu,
-    input: &ProtocolObject<dyn MTLBuffer>,
-    output: &ProtocolObject<dyn MTLBuffer>,
-    len: usize,
-    offset: usize,
-) -> Option<()> {
-    let encoder = compute(gpu)?;
-    let offset_u32 = u32::try_from(offset).ok()?;
-    encoder.setComputePipelineState(&gpu.scan);
-    unsafe {
-        encoder.setBuffer_offset_atIndex(Some(input), 0, 0);
-        encoder.setBuffer_offset_atIndex(Some(output), 0, 1);
-        encoder.setBytes_length_atIndex(NonNull::from(&offset_u32).cast(), 4, 2);
-    }
-    dispatch_1d(&encoder, len);
-    queued(gpu, len)
-}
-
-pub(super) fn encode_sort_prepare<T: MetalElement>(
-    gpu: &Gpu,
-    input: &ProtocolObject<dyn MTLBuffer>,
-    output: &ProtocolObject<dyn MTLBuffer>,
-    padded: usize,
-    count: usize,
-    padding: T,
-) -> Option<()> {
-    let encoder = compute(gpu)?;
-    let count_u32 = u32::try_from(count).ok()?;
-    encoder.setComputePipelineState(&gpu.kernels::<T>().sort_prepare);
-    unsafe {
-        encoder.setBuffer_offset_atIndex(Some(input), 0, 0);
-        encoder.setBuffer_offset_atIndex(Some(output), 0, 1);
-        encoder.setBytes_length_atIndex(NonNull::from(&count_u32).cast(), 4, 2);
-        encoder.setBytes_length_atIndex(NonNull::from(&padding).cast(), size_of::<T>(), 3);
-    }
-    dispatch_1d(&encoder, padded);
-    queued(gpu, padded)
-}
-
-pub(super) fn encode_bitonic_stage<T: MetalElement>(
-    gpu: &Gpu,
-    values: &ProtocolObject<dyn MTLBuffer>,
-    padded: usize,
-    block: usize,
-    stride: usize,
-    ascending: bool,
-) -> Option<()> {
-    let encoder = compute(gpu)?;
-    let block_u32 = u32::try_from(block).ok()?;
-    let stride_u32 = u32::try_from(stride).ok()?;
-    let ascending_u32 = u32::from(ascending);
-    encoder.setComputePipelineState(&gpu.kernels::<T>().bitonic);
-    unsafe {
-        encoder.setBuffer_offset_atIndex(Some(values), 0, 0);
-        encoder.setBytes_length_atIndex(NonNull::from(&block_u32).cast(), 4, 1);
-        encoder.setBytes_length_atIndex(NonNull::from(&stride_u32).cast(), 4, 2);
-        encoder.setBytes_length_atIndex(NonNull::from(&ascending_u32).cast(), 4, 3);
-    }
-    dispatch_1d(&encoder, padded);
-    queued(gpu, padded)
-}
-
 pub(super) fn encode_broadcast<T: MetalElement>(
     gpu: &Gpu,
     input: &ProtocolObject<dyn MTLBuffer>,
@@ -832,42 +708,6 @@ pub(super) fn encode_copy(
         );
     }
     queued(gpu, bytes / 4)
-}
-
-/// The first round of a deviation fold: one partial per threadgroup.
-///
-/// Dispatched as whole threadgroups for the same reason [`encode_reduce`] is —
-/// every thread in a group has to reach the barriers.
-pub(super) fn encode_deviation<T: MetalElement>(
-    gpu: &Gpu,
-    input: &ProtocolObject<dyn MTLBuffer>,
-    output: &ProtocolObject<dyn MTLBuffer>,
-    count: usize,
-    groups: usize,
-    mean: f32,
-) -> Option<()> {
-    let encoder = compute(gpu)?;
-    let count_u32 = u32::try_from(count).ok()?;
-    encoder.setComputePipelineState(&gpu.kernels::<T>().deviation);
-    unsafe {
-        encoder.setBuffer_offset_atIndex(Some(input), 0, 0);
-        encoder.setBuffer_offset_atIndex(Some(output), 0, 1);
-        encoder.setBytes_length_atIndex(NonNull::from(&count_u32).cast(), 4, 2);
-        encoder.setBytes_length_atIndex(NonNull::from(&mean).cast(), 4, 3);
-    }
-    encoder.dispatchThreadgroups_threadsPerThreadgroup(
-        MTLSize {
-            width: groups,
-            height: 1,
-            depth: 1,
-        },
-        MTLSize {
-            width: REDUCE_GROUP,
-            height: 1,
-            depth: 1,
-        },
-    );
-    queued(gpu, count)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1063,47 +903,6 @@ pub(super) fn encode_unary_dual<T: MetalElement>(
     queued(gpu, len)
 }
 
-pub(super) fn encode_fft(
-    gpu: &Gpu,
-    input: &ProtocolObject<dyn MTLBuffer>,
-    output: &ProtocolObject<dyn MTLBuffer>,
-    count: usize,
-    inverse: bool,
-) -> Option<()> {
-    let count_u32 = u32::try_from(count).ok()?;
-    let bits = count.trailing_zeros();
-    let inverse_u32 = u32::from(inverse);
-
-    // Every stage goes to the same compute encoder, whose dispatches run in
-    // order, each seeing the one before it.
-    let encoder = compute(gpu)?;
-    encoder.setComputePipelineState(&gpu.fft_bit_reverse);
-    unsafe {
-        encoder.setBuffer_offset_atIndex(Some(input), 0, 0);
-        encoder.setBuffer_offset_atIndex(Some(output), 0, 1);
-        encoder.setBytes_length_atIndex(NonNull::from(&count_u32).cast(), 4, 2);
-        encoder.setBytes_length_atIndex(NonNull::from(&bits).cast(), 4, 3);
-    }
-    dispatch_1d(&encoder, count);
-
-    let mut stage_length = 2u32;
-    while stage_length <= count_u32 {
-        encoder.setComputePipelineState(&gpu.fft_stage);
-        unsafe {
-            encoder.setBuffer_offset_atIndex(Some(output), 0, 0);
-            encoder.setBytes_length_atIndex(NonNull::from(&count_u32).cast(), 4, 1);
-            encoder.setBytes_length_atIndex(NonNull::from(&stage_length).cast(), 4, 2);
-            encoder.setBytes_length_atIndex(NonNull::from(&inverse_u32).cast(), 4, 3);
-        }
-        dispatch_1d(&encoder, count / 2);
-        if stage_length == count_u32 {
-            break;
-        }
-        stage_length *= 2;
-    }
-    queued(gpu, count.saturating_mul(bits as usize + 1))
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn encode_correlate<T: MetalElement>(
     gpu: &Gpu,
@@ -1202,6 +1001,31 @@ pub(super) fn dispatch_2d(
     let per_group = MTLSize {
         width: 16.min(width.max(1)),
         height: 16.min(height.max(1)),
+        depth: 1,
+    };
+    encoder.dispatchThreads_threadsPerThreadgroup(grid, per_group);
+}
+
+/// One thread per element of `shape`, over the grid the strided shaders take
+/// their coordinates from: the last axis, by the one before, by the rest.
+///
+/// A threadgroup covers a square of the last two axes, since one side of a
+/// copy may run along either of them.
+fn dispatch_strided(encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>, shape: &[u32]) {
+    let axis = |from_last: usize| {
+        let index = shape.len().checked_sub(from_last + 1);
+        index.map_or(1, |index| shape[index] as usize)
+    };
+    let rest = &shape[..shape.len().saturating_sub(2)];
+    let grid = MTLSize {
+        width: axis(0),
+        height: axis(1),
+        depth: rest.iter().map(|&extent| extent as usize).product(),
+    };
+    let height = grid.height.min(16);
+    let per_group = MTLSize {
+        width: grid.width.min(256 / height),
+        height,
         depth: 1,
     };
     encoder.dispatchThreads_threadsPerThreadgroup(grid, per_group);

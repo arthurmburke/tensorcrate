@@ -405,10 +405,14 @@ impl<'a, T: Copy + 'static, B: Backend> TensorView<'a, T, B> {
     /// order — one strided copy on the view's backend, which on `Metal` runs on
     /// the GPU without waiting.
     pub fn contiguous(&self) -> Tensor<T, B> {
+        self.to_backend()
+    }
+
+    /// The view's elements as a tensor on backend `B2`.
+    pub fn to_backend<B2: Backend>(&self) -> Tensor<T, B2> {
         if self.is_whole() {
             return Tensor::from_parts(self.shape, self.data.to_backend());
         }
-        let len = self.len();
         let storage = B::strided_copy(
             self.data.storage(),
             &self.shape,
@@ -417,15 +421,8 @@ impl<'a, T: Copy + 'static, B: Backend> TensorView<'a, T, B> {
                 strides: &self.strides,
             },
         );
-        Tensor::from_parts(self.shape, Vector::from_storage(len, storage))
-    }
-
-    /// The view's elements as a tensor on backend `B2`.
-    pub fn to_backend<B2: Backend>(&self) -> Tensor<T, B2> {
-        if self.is_whole() {
-            return Tensor::from_parts(self.shape, self.data.to_backend());
-        }
-        self.contiguous().to_backend()
+        let storage = super::backend::transfer_owned::<T, B, B2>(storage);
+        Tensor::from_parts(self.shape, Vector::from_storage(self.len(), storage))
     }
 
     /// The element at `index`, one coordinate per axis, or `None` if it is

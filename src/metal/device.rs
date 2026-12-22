@@ -16,6 +16,7 @@ use objc2_metal::{
 
 use super::MetalElement;
 use super::pool::Pool;
+use super::sort::SortKernels;
 
 /// The compute kernels, compiled by `build.rs` and embedded in the crate.
 ///
@@ -35,13 +36,15 @@ pub(super) struct Gpu {
     /// One set of pipelines per [`MetalElement`], indexed by
     /// [`MetalElement::INDEX`].
     pub(super) typed: [Typed; 3],
-    /// The scan runs over a `float` buffer whatever the tensor's type.
-    pub(super) scan: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     /// The strided copy for elements of 1, 2, 4, 8 and 16 bytes, in that
     /// order: it moves bits, so it is chosen by width rather than type.
     pub(super) strided_copy: [Pipeline; 5],
-    pub(super) fft_bit_reverse: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
-    pub(super) fft_stage: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    /// The radix sort for keys of two and four bytes, and the scan of its
+    /// digit counts.
+    pub(super) sort: [SortKernels; 2],
+    pub(super) sort_total: Pipeline,
+    pub(super) sort_scan: Pipeline,
+    pub(super) fft: Pipeline,
     pub(super) operators: [Pipeline; 2],
     pub(super) krylov: [Pipeline; 2],
     pub(super) triangular: [Pipeline; 2],
@@ -113,11 +116,10 @@ pub(super) struct Typed {
     pub(super) compare: Pipeline,
     pub(super) compare_scalar: Pipeline,
     pub(super) clamp: Pipeline,
-    pub(super) reduce: Pipeline,
-    pub(super) widen: Pipeline,
-    pub(super) narrow: Pipeline,
-    pub(super) sort_prepare: Pipeline,
-    pub(super) bitonic: Pipeline,
+    /// A fold or a scan of a whole buffer, one SIMD group per slice of it.
+    pub(super) fold: Pipeline,
+    pub(super) fold_deviations: Pipeline,
+    pub(super) scan: Pipeline,
     pub(super) transpose: Pipeline,
     pub(super) correlate: Pipeline,
     pub(super) pad_zeros: Pipeline,
@@ -126,7 +128,6 @@ pub(super) struct Typed {
     pub(super) unary_dual: Pipeline,
     pub(super) power: Pipeline,
     pub(super) power_scalar: Pipeline,
-    pub(super) deviation: Pipeline,
     pub(super) axis_moments: Pipeline,
     /// The same along rows, one SIMD group per row.
     pub(super) row_moments: Pipeline,
@@ -169,6 +170,11 @@ impl Gpu {
     /// The pipelines compiled for element type `T`.
     pub(super) fn kernels<T: MetalElement>(&self) -> &Typed {
         &self.typed[T::INDEX]
+    }
+
+    /// The radix sort for keys of `T`'s width.
+    pub(super) fn sort<T: MetalElement>(&self) -> &SortKernels {
+        &self.sort[usize::from(size_of::<T>() == 4)]
     }
 
     /// The strided copy for elements of `T`'s width, if it is one the kernel
@@ -413,11 +419,14 @@ pub(super) fn build_gpu() -> Option<Gpu> {
             compare: kernel("compare")?,
             compare_scalar: kernel("compare_scalar")?,
             clamp: kernel("clamp_values")?,
-            reduce: kernel("reduce_partial")?,
-            widen: kernel("widen")?,
-            narrow: kernel("narrow")?,
-            sort_prepare: kernel("sort_prepare")?,
-            bitonic: kernel("bitonic_stage")?,
+            fold: kernel("fold_units")?,
+            // One kernel serves both for `f32`.
+            fold_deviations: kernel(if suffix == f32::SUFFIX {
+                "fold_units"
+            } else {
+                "fold_deviations"
+            })?,
+            scan: kernel("scan_units")?,
             transpose: kernel("transpose_tiled")?,
             correlate: kernel("correlate")?,
             pad_zeros: kernel("pad_zeros")?,
@@ -426,7 +435,6 @@ pub(super) fn build_gpu() -> Option<Gpu> {
             unary_dual: kernel("unary_dual")?,
             power: kernel("power")?,
             power_scalar: kernel("power_scalar")?,
-            deviation: kernel("deviation_partial")?,
             axis_moments: kernel("axis_moments")?,
             row_moments: kernel("row_moments")?,
             distribution: kernel("distribution")?,
@@ -442,13 +450,19 @@ pub(super) fn build_gpu() -> Option<Gpu> {
             )),
         })
     };
+    let sort = |suffix: &str| -> Option<SortKernels> {
+        Some(SortKernels {
+            count: pipeline(&format!("sort_count_{suffix}"))?,
+            scatter: pipeline(&format!("sort_scatter_{suffix}"))?,
+            small: pipeline(&format!("sort_small_{suffix}"))?,
+        })
+    };
     Some(Gpu {
         typed: [
             typed(f32::SUFFIX)?,
             typed(f16::SUFFIX)?,
             typed(bf16::SUFFIX)?,
         ],
-        scan: pipeline("scan_step")?,
         strided_copy: [
             pipeline("strided_copy_x8")?,
             pipeline("strided_copy_x16")?,
@@ -456,8 +470,10 @@ pub(super) fn build_gpu() -> Option<Gpu> {
             pipeline("strided_copy_x64")?,
             pipeline("strided_copy_x128")?,
         ],
-        fft_bit_reverse: pipeline("fft_bit_reverse")?,
-        fft_stage: pipeline("fft_stage")?,
+        sort: [sort("x16")?, sort("x32")?],
+        sort_total: pipeline("sort_total")?,
+        sort_scan: pipeline("scan_units_u32")?,
+        fft: pipeline("fft_pass")?,
         operators: [
             pipeline("linear_operator_f32")?,
             pipeline("linear_operator_c32")?,

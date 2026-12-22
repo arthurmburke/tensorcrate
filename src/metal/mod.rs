@@ -11,8 +11,8 @@
 //! reductions and arg-reductions fold any strided layout, one dispatch each.
 //! Arithmetic runs in the element type; sums, products and moments
 //! accumulate in `f32` and round once. M5 GPUs additionally use Metal 4
-//! TensorOps for matrix products. Radix-2 FFTs run in `f32`; `f64`, matrix
-//! inversion, and non-radix-2 FFTs stay on the CPU.
+//! TensorOps for matrix products. Power-of-two FFTs run in `f32`; `f64`,
+//! matrix inversion, and FFTs of other lengths stay on the CPU.
 //!
 //! Every low-level entry point returns `Option`: if no Metal device is available
 //! or an operation cannot be encoded, the Metal backend rejects the operation.
@@ -35,6 +35,8 @@ mod codegen;
 mod cross;
 mod device;
 mod encode;
+mod fft;
+mod fold;
 mod fused;
 mod krylov;
 mod operators;
@@ -43,6 +45,7 @@ pub(crate) use cross::cross_values;
 mod ops;
 mod pool;
 mod slices;
+mod sort;
 mod sync;
 #[cfg(test)]
 mod tests;
@@ -86,37 +89,19 @@ pub trait MetalElement: Real + sealed::Sealed {
     /// Position in [`Gpu::typed`].
     #[doc(hidden)]
     const INDEX: usize;
-
-    /// The extreme of the IEEE total order at the end a sort trims its padding
-    /// from: the largest key for an ascending sort, the smallest for a
-    /// descending one. Both are NaNs, so no input NaN can sort past them.
-    #[doc(hidden)]
-    fn sort_padding(ascending: bool) -> Self;
 }
 
 impl MetalElement for f32 {
     const SUFFIX: &'static str = "f32";
     const INDEX: usize = 0;
-
-    fn sort_padding(ascending: bool) -> Self {
-        f32::from_bits(if ascending { 0x7FFF_FFFF } else { 0xFFFF_FFFF })
-    }
 }
 
 impl MetalElement for f16 {
     const SUFFIX: &'static str = "f16";
     const INDEX: usize = 1;
-
-    fn sort_padding(ascending: bool) -> Self {
-        f16::from_bits(if ascending { 0x7FFF } else { 0xFFFF })
-    }
 }
 
 impl MetalElement for bf16 {
     const SUFFIX: &'static str = "bf16";
     const INDEX: usize = 2;
-
-    fn sort_padding(ascending: bool) -> Self {
-        bf16::from_bits(if ascending { 0x7FFF } else { 0xFFFF })
-    }
 }

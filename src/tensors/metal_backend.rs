@@ -133,8 +133,9 @@ impl<T: Copy + 'static> Matrix<T, Metal> {
 impl<T: MetalElement> Vector<T, Metal> {
     /// Dot product with a vector of the same length.
     ///
-    /// Multiplication and reduction both run on the GPU. The final scalar is a
-    /// synchronization point and is rounded to `T` once.
+    /// One fused kernel multiplies and accumulates in `f32` without storing the
+    /// products. The final scalar is a synchronization point and is rounded to
+    /// `T` once.
     ///
     /// # Panics
     ///
@@ -145,11 +146,7 @@ impl<T: MetalElement> Vector<T, Metal> {
         if self.is_empty() {
             return T::zero();
         }
-        let products = require_metal(
-            "dot product multiplication",
-            self.storage().elementwise(other.storage(), BinaryOp::Mul),
-        );
-        let total = require_metal("dot product reduction", products.reduce(Reduce::Sum));
+        let total = require_metal("dot product", self.storage().dot(other.storage()));
         T::from_f64(f64::from(total))
     }
 
@@ -273,7 +270,7 @@ impl<T: MetalElement> Vector<T, Metal> {
 
     /// Inclusive prefix sum, staying resident.
     ///
-    /// `log2(len)` dispatches of a Hillis–Steele scan. Its additions associate
+    /// Two passes over the vector whatever its length. The additions associate
     /// differently from the host's running total, so the two agree to a
     /// rounding error rather than bit for bit.
     pub fn prefix_sum(&self) -> Self {
@@ -283,7 +280,7 @@ impl<T: MetalElement> Vector<T, Metal> {
 
     /// Sort in [`SortOrder`]'s total order, staying resident.
     ///
-    /// A bitonic sort over integer sort keys, so the result matches a host
+    /// A radix sort over integer sort keys, so the result matches a host
     /// total-order sort exactly, NaNs included.
     pub fn sorted(&self, order: SortOrder) -> Self {
         let data = require_metal("vector sort", self.storage().sort(order));

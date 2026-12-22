@@ -955,3 +955,203 @@ fn broadcasts_and_axis_reductions_are_one_dispatch_each_without_waiting() {
     assert_eq!(variances.to_vec(), [143.0 / 12.0; 2]);
     assert_eq!(positions.to_vec(), [3u32; 6]);
 }
+
+/// Lengths either side of every boundary the folds, scans and sorts have: a
+/// vector of four, a SIMD group's row, a unit, a sort block, and many of each.
+const LENGTHS: [usize; 16] = [
+    1, 3, 4, 5, 127, 129, 255, 1000, 1024, 1025, 4095, 4096, 4097, 12_289, 65_536, 300_001,
+];
+
+/// Bits without structure: xorshift.
+fn noise(len: usize) -> Vec<u32> {
+    let mut state = 0x9E37_79B9u32;
+    let next = || {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        state
+    };
+    std::iter::repeat_with(next).take(len).collect()
+}
+
+#[test]
+fn sorts_match_the_total_order_at_every_length() {
+    use crate::tensors::SortOrder;
+    // Every bit pattern is fair game: NaNs of both signs, infinities, zeros.
+    macro_rules! check {
+        ($t:ty, $bits:ty) => {
+            for len in LENGTHS {
+                let values: Vec<$t> = (noise(len).iter())
+                    .map(|&bits| <$t>::from_bits(bits as $bits))
+                    .collect();
+                let Some(buffer) = MetalBuffer::from_slice(&values) else {
+                    return;
+                };
+                let mut want = values.clone();
+                want.sort_by(<$t>::total_cmp);
+                for order in [SortOrder::Ascending, SortOrder::Descending] {
+                    let got = buffer.sort(order).unwrap().to_vec();
+                    let same = got.iter().map(|x| x.to_bits());
+                    assert!(
+                        same.eq(want.iter().map(|x| x.to_bits())),
+                        "{} {order:?}, len {len}",
+                        stringify!($t)
+                    );
+                    want.reverse();
+                }
+                // The input is only read.
+                let kept = buffer.to_vec();
+                assert!(
+                    kept.iter()
+                        .zip(&values)
+                        .all(|(a, b)| a.to_bits() == b.to_bits())
+                );
+            }
+        };
+    }
+    check!(f32, u32);
+    check!(f16, u16);
+    check!(bf16, u16);
+}
+
+#[test]
+fn folds_and_scans_are_exact_on_integers_at_every_length() {
+    use crate::tensors::Reduce;
+    for len in LENGTHS {
+        // Small integers, whose sums `f32` holds however they associate.
+        let x: Vec<f32> = noise(len).iter().map(|b| (b % 7) as f32 - 3.0).collect();
+        let y: Vec<f32> = noise(len)
+            .iter()
+            .map(|b| (b / 7 % 5) as f32 - 2.0)
+            .collect();
+        let Some(gx) = MetalBuffer::from_slice(&x) else {
+            return;
+        };
+        let gy = MetalBuffer::from_slice(&y).unwrap();
+        let sum: f32 = x.iter().sum();
+        assert_eq!(gx.reduce(Reduce::Sum), Some(sum), "sum, len {len}");
+        let dot: f32 = x.iter().zip(&y).map(|(a, b)| a * b).sum();
+        assert_eq!(gx.dot(&gy), Some(dot), "dot, len {len}");
+        let squares: f32 = x.iter().map(|a| (a - 1.0) * (a - 1.0)).sum();
+        assert_eq!(gx.sum_squared_deviations(1.0), Some(squares), "len {len}");
+        let mut total = 0.0;
+        let running = x.iter().map(|a| {
+            total += a;
+            total
+        });
+        let scan = gx.prefix_sum().unwrap().to_vec();
+        assert!(running.eq(scan), "scan, len {len}");
+
+        let (mean, deviations) = gx.moments().unwrap();
+        let exact = x.iter().map(|&a| f64::from(a)).sum::<f64>() / len as f64;
+        let want: f64 = x.iter().map(|&a| (f64::from(a) - exact).powi(2)).sum();
+        assert!((f64::from(mean) - exact).abs() < 1e-6, "mean, len {len}");
+        assert!((f64::from(deviations) - want).abs() <= 1e-5 * want + 1e-6);
+
+        // The extreme sits last, and a NaN beside it loses to it.
+        let mut x = x;
+        x[len - 1] = 9.0;
+        x[len / 2] = if len > 1 { f32::NAN } else { 9.0 };
+        let spiked = MetalBuffer::from_slice(&x).unwrap();
+        assert_eq!(spiked.reduce(Reduce::Max), Some(9.0), "max, len {len}");
+        x.iter_mut().for_each(|a| *a = -*a);
+        let spiked = MetalBuffer::from_slice(&x).unwrap();
+        assert_eq!(spiked.reduce(Reduce::Min), Some(-9.0), "min, len {len}");
+    }
+    let nans = MetalBuffer::from_slice(&[f32::NAN; 200]).unwrap();
+    assert_eq!(nans.reduce(Reduce::Max), Some(f32::NEG_INFINITY));
+}
+
+#[test]
+fn scans_and_dots_of_half_types_accumulate_in_f32() {
+    let len = 5000;
+    let ones = vec![f16::ONE; len];
+    let Some(buffer) = MetalBuffer::from_slice(&ones) else {
+        return;
+    };
+    assert_eq!(buffer.dot(&buffer), Some(len as f32));
+    let scan = buffer.prefix_sum().unwrap().to_vec();
+    // An `f16` running total would stick at 2048.
+    for (i, x) in scan.iter().enumerate() {
+        assert_eq!(*x, f16::from_f32((i + 1) as f32), "element {i}");
+    }
+    assert_eq!(buffer.moments(), Some((1.0, 0.0)));
+}
+
+#[test]
+fn moments_wait_for_the_gpu_once() {
+    let Some(buffer) = MetalBuffer::from_slice(&vec![2.0f32; 10_000]) else {
+        return;
+    };
+    synchronize();
+    let before = activity().unwrap().1;
+    assert_eq!(buffer.moments(), Some((2.0, 0.0)));
+    assert_eq!(activity().unwrap().1, before + 1);
+}
+
+#[test]
+fn ffts_of_complex_values_are_accurate_at_every_length() {
+    use crate::tensors::Vector;
+    let rms = |got: &[f32], want: &[f64]| {
+        let pairs = got.iter().zip(want);
+        let error: f64 = pairs.map(|(&g, w)| (f64::from(g) - w).powi(2)).sum();
+        (error / want.iter().map(|w| w * w).sum::<f64>()).sqrt()
+    };
+    for bits in 0..=18 {
+        let n = 1usize << bits;
+        let parts: Vec<f32> = (noise(2 * n).iter())
+            .map(|b| (b >> 8) as f32 / (1 << 24) as f32 - 0.5)
+            .collect();
+        let part = |k: usize| -> Vector<f64> {
+            let values = parts.iter().skip(k).step_by(2).map(|&x| f64::from(x));
+            Vector::new(values.collect::<Vec<_>>())
+        };
+        // F(a + ib) = F(a) + i·F(b), from the host's `f64` real transform.
+        let (a, b) = (part(0).fft(), part(1).fft());
+        let want: Vec<f64> = (a.as_slice().iter().zip(b.as_slice()))
+            .flat_map(|(a, b)| [a.real - b.im, a.im + b.real])
+            .collect();
+        let Some(buffer) = MetalBuffer::from_slice(&parts) else {
+            return;
+        };
+        let spectrum = buffer.fft().unwrap();
+        let error = rms(spectrum.as_slice(), &want);
+        assert!(error < 6e-7, "fft of 2^{bits}: {error:e}");
+        let parts: Vec<f64> = parts.iter().map(|&x| f64::from(x)).collect();
+        let error = rms(spectrum.ifft().unwrap().as_slice(), &parts);
+        assert!(error < 1e-6, "round trip of 2^{bits}: {error:e}");
+    }
+    let odd = MetalBuffer::from_slice(&[0.0f32; 6]).unwrap();
+    assert!(odd.fft().is_none(), "three points");
+}
+
+#[test]
+fn strided_kernels_agree_with_the_host_at_every_rank() {
+    use crate::tensors::{Host, Metal, Tensor, Vector};
+    let shape = [3, 4, 2, 5, 3, 2];
+    for rank in 1..=6 {
+        let shape = &shape[..rank];
+        let len: usize = shape.iter().product();
+        let values: Vec<f32> = (0..len).map(|i| i as f32).collect();
+        let host = Tensor::<f32, Host>::from_vector(shape, Vector::new(values));
+        let gpu = host.to_backend::<Metal>();
+        // Reversed axes coalesce least: every axis stays its own.
+        let reversed: Vec<usize> = (0..rank).rev().collect();
+        let (h, g) = (host.permute(&reversed), gpu.permute(&reversed));
+        synchronize();
+        let before = activity();
+        let copy = g.to_backend::<Metal>();
+        if let (Some(before), Some(after)) = (before, activity()) {
+            let copies = after.0 - before.0;
+            assert_eq!(copies, 1, "a view is copied once, rank {rank}");
+        }
+        let h = h.to_backend::<Host>();
+        assert!(copy.to_backend::<Host>() == h, "permute, rank {rank}");
+        let sum = &copy + &g.to_backend::<Metal>();
+        assert!(sum.to_backend::<Host>() == &h + &h, "add, rank {rank}");
+        for axis in 0..rank {
+            let (h, g) = (h.sum_axes(axis, false), copy.sum_axes(axis, false));
+            assert!(g.to_backend::<Host>() == h, "sum {axis}, rank {rank}");
+        }
+    }
+}

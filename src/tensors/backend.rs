@@ -192,6 +192,19 @@ pub(crate) fn transfer<T: Copy + 'static, B: Backend, B2: Backend>(
     B2::store(B::as_slice(storage))
 }
 
+/// The same for storage the caller is done with, which moves when `B` and `B2`
+/// are one backend.
+pub(crate) fn transfer_owned<T: Copy + 'static, B: Backend, B2: Backend>(
+    storage: B::Storage<T>,
+) -> B2::Storage<T> {
+    if std::any::TypeId::of::<B>() == std::any::TypeId::of::<B2>() {
+        let storage = std::mem::ManuallyDrop::new(storage);
+        // SAFETY: as in `transfer`.
+        return unsafe { std::mem::transmute_copy::<B::Storage<T>, B2::Storage<T>>(&storage) };
+    }
+    B2::store(B::as_slice(&storage))
+}
+
 /// One side of a strided copy: over a copied shape, element `[i₀, …, iₙ₋₁]`
 /// is storage element `offset + Σ iₖ·strides[k]`.
 #[doc(hidden)]
@@ -845,11 +858,16 @@ mod gpu {
             Some(Self(Residency::Device(self.device()?.unary(op)?)))
         }
 
-        /// `Σ(xᵢ − mean)²` over the whole allocation. Like
-        /// [`reduce`](Self::reduce) this ends on the CPU, since its result is a
-        /// number.
-        pub(crate) fn sum_squared_deviations(&self, mean: f32) -> Option<f32> {
-            self.device()?.sum_squared_deviations(mean)
+        /// The unrounded mean and `Σ(xᵢ − mean)²` of the whole allocation. Like
+        /// [`reduce`](Self::reduce) this ends on the CPU, since its results are
+        /// numbers.
+        pub(crate) fn moments(&self) -> Option<(f32, f32)> {
+            self.device()?.moments()
+        }
+
+        /// `Σ xᵢ·yᵢ` as the unrounded `f32` accumulator, ending on the CPU.
+        pub(crate) fn dot(&self, rhs: &Self) -> Option<f32> {
+            self.device()?.dot(rhs.device()?)
         }
 
         /// Per-row or per-column means and deviation sums, both staying in
