@@ -8,9 +8,10 @@
 
 use std::ops::{Add, Div, Mul, RangeBounds, Sub};
 
-use super::{Lazy, MatrixVar, Node, ScalarVar, TapeValue, TensorVar, VectorVar, sum_of};
+use super::{Lazy, MatrixVar, Node, ScalarVar, TapeValue, TensorVar, VectorVar};
 use crate::numbers::Real;
 use crate::statistics::Correction;
+use crate::tensors::elementwise::{Elementwise, picking, share_against, shares, sum_of};
 use crate::tensors::layout::{AxisIndex, bounds, resolve_axis};
 use crate::tensors::{Analytic, Axes, BinaryOp, Compare, Kernels, Reduce, Tensor, TensorView};
 
@@ -36,9 +37,6 @@ fn sum_to_shape<E: Real, B: Kernels<E>>(gradient: &Tensor<E, B>, shape: &[usize]
     summed.reshape(shape)
 }
 
-/// The axes a reduction folds, resolved against `shape` — which the forward
-/// reduction has already checked — the shape its result has with them kept at
-/// extent `1`, and how many elements each slice holds.
 /// One where `values` is zero and zero elsewhere.
 fn zeros_of<E: Real, B: Kernels<E>>(values: &Tensor<E, B>) -> Tensor<E, B> {
     let below = values.compare_scalar(E::zero(), Compare::LessEqual, false);
@@ -46,6 +44,9 @@ fn zeros_of<E: Real, B: Kernels<E>>(values: &Tensor<E, B>) -> Tensor<E, B> {
     below.elementwise(&above, BinaryOp::Mul)
 }
 
+/// The axes a reduction folds, resolved against `shape` — which the forward
+/// reduction has already checked — the shape its result has with them kept at
+/// extent `1`, and how many elements each slice holds.
 fn folding(axes: &impl Axes, shape: &[usize]) -> (Vec<usize>, Vec<usize>, usize) {
     let folded = axes
         .resolve_axes(shape.len())
@@ -248,20 +249,13 @@ impl<'t, B: Kernels<E>, E: Real> TensorVar<'t, B, E> {
     #[track_caller]
     fn select_pair(&self, other: &Self, largest: bool) -> Self {
         self.assert_same_tape(other);
-        let op = if largest { Compare::Max } else { Compare::Min };
-        let value = self.value().compare(other.value(), op);
+        let value = self.value().compare(other.value(), picking(largest));
         let (left, right) = (self.node.clone(), other.node.clone());
         self.record(value, move |adjoint| {
             let (a, b) = (left.value(), right.value());
-            let share = a.compare(b, Compare::MaxShare);
-            let complement = share.with_scalar(E::one(), BinaryOp::Sub, true);
-            let (mine, theirs) = if largest {
-                (&share, &complement)
-            } else {
-                (&complement, &share)
-            };
-            let left_adjoint = adjoint.elementwise(mine, BinaryOp::Mul);
-            let right_adjoint = adjoint.elementwise(theirs, BinaryOp::Mul);
+            let (mine, theirs) = shares(a, b, largest);
+            let left_adjoint = adjoint.elementwise(&mine, BinaryOp::Mul);
+            let right_adjoint = adjoint.elementwise(&theirs, BinaryOp::Mul);
             left.accumulate(sum_to_shape(&left_adjoint, a.shape()));
             right.accumulate(sum_to_shape(&right_adjoint, b.shape()));
         })
@@ -295,19 +289,11 @@ impl<'t, B: Kernels<E>, E: Real> TensorVar<'t, B, E> {
     }
 
     fn select_scalar(&self, scalar: E, largest: bool) -> Self {
-        let op = if largest { Compare::Max } else { Compare::Min };
-        let value = self.value().compare_scalar(scalar, op, false);
+        let value = self.value().compare_scalar(scalar, picking(largest), false);
         let parent = self.node.clone();
         self.record(value, move |adjoint| {
-            let share = parent
-                .value()
-                .compare_scalar(scalar, Compare::MaxShare, false);
-            let weight = if largest {
-                share
-            } else {
-                share.with_scalar(E::one(), BinaryOp::Sub, true)
-            };
-            parent.accumulate(adjoint.elementwise(&weight, BinaryOp::Mul));
+            let share = share_against(parent.value(), scalar, largest);
+            parent.accumulate(adjoint.elementwise(&share, BinaryOp::Mul));
         })
     }
 
@@ -317,9 +303,8 @@ impl<'t, B: Kernels<E>, E: Real> TensorVar<'t, B, E> {
         let value = self.value().unary(f);
         let parent = self.node.clone();
         self.record(value, move |adjoint| {
-            let x = parent.value();
-            let (_, product) = B::vector_unary_dual(x.as_vector(), adjoint.as_vector(), f);
-            parent.accumulate(Tensor::from_vector(x.shape(), product));
+            let (_, product) = parent.value().unary_dual(adjoint, f);
+            parent.accumulate(product);
         })
     }
 

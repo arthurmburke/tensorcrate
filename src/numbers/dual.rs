@@ -311,26 +311,36 @@ impl<T: Float> Sqrt for Dual<T> {
     }
 }
 
+/// `(a + bε)^(c + dε)`. Since `x^y = exp(y·ln x)`, the real part is `a^c` and the
+/// `ε` part is `c·a^(c−1)·b + a^c·ln(a)·d`. A constant exponent gives the power
+/// rule and a constant base gives the exponential rule.
+///
+/// A zero tangent contributes nothing, even where its coefficient is not finite:
+/// `d/dx x²` is defined at `x ≤ 0`, where `ln x` is not.
+fn power_rule<T: Num + Copy>(
+    base: Dual<T>,
+    exponent: Dual<T>,
+    power: impl Fn(T, T) -> T,
+    ln: impl FnOnce(T) -> T,
+) -> Dual<T> {
+    let (a, b) = (base.real, base.dual);
+    let (c, d) = (exponent.real, exponent.dual);
+    let real = power(a, c);
+    let mut dual = T::zero();
+    if !b.is_zero() && !c.is_zero() {
+        dual = dual + c * power(a, c - T::one()) * b;
+    }
+    if !d.is_zero() {
+        dual = dual + real * ln(a) * d;
+    }
+    Dual::new(real, dual)
+}
+
 impl<T: Float> Power for Dual<T> {
     type Output = Dual<T>;
-    /// `(a + bε)^(c + dε)`. Via `x^y = exp(y·ln x)`, the real part is `a^c` and
-    /// the `ε` part is `c·a^(c−1)·b + a^c·ln(a)·d` — so a constant exponent gives
-    /// the power rule and a constant base gives the exponential rule.
-    ///
-    /// A zero tangent contributes nothing, even where its coefficient is not
-    /// finite: `d/dx x²` is defined at `x ≤ 0`, where `ln x` is not.
+    /// The power rule and the exponential rule together; see [`power_rule`].
     fn power(self, exponent: Dual<T>) -> Dual<T> {
-        let (a, b) = (self.real, self.dual);
-        let (c, d) = (exponent.real, exponent.dual);
-        let real = a.powf(c);
-        let mut dual = T::zero();
-        if !b.is_zero() && !c.is_zero() {
-            dual = dual + c * a.powf(c - T::one()) * b;
-        }
-        if !d.is_zero() {
-            dual = dual + real * a.ln() * d;
-        }
-        Dual::new(real, dual)
+        power_rule(self, exponent, T::powf, T::ln)
     }
 }
 
@@ -458,24 +468,9 @@ impl<T: Float + Coefficient> Sqrt for Dual<Complex<T>> {
 
 impl<T: Float + Coefficient> Power for Dual<Complex<T>> {
     type Output = Dual<Complex<T>>;
-    /// `(a + bε)^(c + dε)`. Via `x^y = exp(y·ln x)`, the real part is `a^c` and
-    /// the `ε` part is `c·a^(c−1)·b + a^c·ln(a)·d` — so a constant exponent gives
-    /// the power rule and a constant base gives the exponential rule.
-    ///
-    /// A zero tangent contributes nothing, even where its coefficient is not
-    /// finite: `d/dx x²` is defined at `x ≤ 0`, where `ln x` is not.
+    /// The power rule and the exponential rule together; see [`power_rule`].
     fn power(self, exponent: Dual<Complex<T>>) -> Dual<Complex<T>> {
-        let (a, b) = (self.real, self.dual);
-        let (c, d) = (exponent.real, exponent.dual);
-        let real = a.power(c);
-        let mut dual = Complex::<T>::zero();
-        if !b.is_zero() && !c.is_zero() {
-            dual = dual + c * a.power(c - Complex::<T>::one()) * b;
-        }
-        if !d.is_zero() {
-            dual = dual + real * a.ln() * d;
-        }
-        Dual::new(real, dual)
+        power_rule(self, exponent, Power::power, Ln::ln)
     }
 }
 
