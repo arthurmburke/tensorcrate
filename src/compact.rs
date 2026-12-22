@@ -100,6 +100,12 @@ pub(crate) fn is_compact<T: 'static>() -> bool {
     same::<T, f16>() || same::<T, bf16>()
 }
 
+/// The vector kernels of this build.
+#[cfg(all(feature = "simd", target_arch = "aarch64"))]
+use neon as vector;
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+use x86 as vector;
+
 /// Evaluate `$body` with `$C` bound to the compact type `$T` is, or give
 /// `$otherwise` when it is neither.
 macro_rules! dispatch {
@@ -136,9 +142,32 @@ pub(crate) fn narrow<T: 'static>(values: &[f32]) -> Option<Vec<T>> {
     }, otherwise None)
 }
 
+/// Convert `values` into `out` when one of them is compact and the other `f32`,
+/// returning whether they were.
+pub(crate) fn convert<T: 'static, U: 'static>(values: &[T], out: &mut [U]) -> bool {
+    assert_eq!(values.len(), out.len(), "convert: lengths differ");
+    if same::<U, f32>() {
+        dispatch!(T, C => {
+            widen_into::<C>(cast(values), cast_mut(out));
+            true
+        }, otherwise false)
+    } else if same::<T, f32>() {
+        dispatch!(U, C => {
+            narrow_into::<C>(cast(values), cast_mut(out));
+            true
+        }, otherwise false)
+    } else {
+        false
+    }
+}
+
 fn widen_into<C: Compact>(values: &[C], out: &mut [f32]) {
     #[cfg(all(feature = "simd", target_arch = "aarch64"))]
     if neon::widen(values, out) {
+        return;
+    }
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    if x86::widen(values, out) {
         return;
     }
     for (out, &x) in out.iter_mut().zip(values) {
@@ -149,6 +178,10 @@ fn widen_into<C: Compact>(values: &[C], out: &mut [f32]) {
 fn narrow_into<C: Compact>(values: &[f32], out: &mut [C]) {
     #[cfg(all(feature = "simd", target_arch = "aarch64"))]
     if neon::narrow(values, out) {
+        return;
+    }
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    if x86::narrow(values, out) {
         return;
     }
     for (out, &x) in out.iter_mut().zip(values) {
@@ -261,8 +294,8 @@ pub(crate) fn matmul<T: 'static>(
 
 /// `out = a op b`, elementwise.
 pub(crate) fn elementwise<T: 'static>(a: &[T], b: &[T], op: BinaryOp, out: &mut [T]) -> bool {
-    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
-    return dispatch!(T, C => neon::binary::<C>(cast(a), cast(b), op, cast_mut(out)), otherwise false);
+    #[cfg(all(feature = "simd", any(target_arch = "aarch64", target_arch = "x86_64")))]
+    return dispatch!(T, C => vector::binary::<C>(cast(a), cast(b), op, cast_mut(out)), otherwise false);
     #[allow(unreachable_code)]
     {
         let _ = (a, b, op, out);
@@ -278,8 +311,8 @@ pub(crate) fn broadcast<T: Copy + 'static>(
     scalar_left: bool,
     out: &mut [T],
 ) -> bool {
-    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
-    return dispatch!(T, C => neon::broadcast::<C>(
+    #[cfg(all(feature = "simd", any(target_arch = "aarch64", target_arch = "x86_64")))]
+    return dispatch!(T, C => vector::broadcast::<C>(
         cast(values),
         cast_value(scalar),
         op,
@@ -295,8 +328,8 @@ pub(crate) fn broadcast<T: Copy + 'static>(
 
 /// `out = op(a, b)`, elementwise, including the `1`/`0` predicates.
 pub(crate) fn compare<T: 'static>(a: &[T], b: &[T], op: Compare, out: &mut [T]) -> bool {
-    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
-    return dispatch!(T, C => neon::compare::<C>(cast(a), cast(b), op, cast_mut(out)), otherwise false);
+    #[cfg(all(feature = "simd", any(target_arch = "aarch64", target_arch = "x86_64")))]
+    return dispatch!(T, C => vector::compare::<C>(cast(a), cast(b), op, cast_mut(out)), otherwise false);
     #[allow(unreachable_code)]
     {
         let _ = (a, b, op, out);
@@ -312,8 +345,8 @@ pub(crate) fn compare_scalar<T: Copy + 'static>(
     scalar_left: bool,
     out: &mut [T],
 ) -> bool {
-    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
-    return dispatch!(T, C => neon::compare_scalar::<C>(
+    #[cfg(all(feature = "simd", any(target_arch = "aarch64", target_arch = "x86_64")))]
+    return dispatch!(T, C => vector::compare_scalar::<C>(
         cast(values),
         cast_value(scalar),
         op,
@@ -330,8 +363,8 @@ pub(crate) fn compare_scalar<T: Copy + 'static>(
 /// `out = min(max(values, low), high)`.
 #[cfg_attr(not(feature = "simd"), allow(dead_code))]
 pub(crate) fn clamp<T: Copy + 'static>(values: &[T], low: T, high: T, out: &mut [T]) -> bool {
-    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
-    return dispatch!(T, C => neon::clamp::<C>(
+    #[cfg(all(feature = "simd", any(target_arch = "aarch64", target_arch = "x86_64")))]
+    return dispatch!(T, C => vector::clamp::<C>(
         cast(values),
         cast_value(low),
         cast_value(high),
@@ -346,12 +379,474 @@ pub(crate) fn clamp<T: Copy + 'static>(values: &[T], low: T, high: T, out: &mut 
 
 /// `out = √values`.
 pub(crate) fn sqrt<T: 'static>(values: &[T], out: &mut [T]) -> bool {
-    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
-    return dispatch!(T, C => neon::sqrt::<C>(cast(values), cast_mut(out)), otherwise false);
+    #[cfg(all(feature = "simd", any(target_arch = "aarch64", target_arch = "x86_64")))]
+    return dispatch!(T, C => vector::sqrt::<C>(cast(values), cast_mut(out)), otherwise false);
     #[allow(unreachable_code)]
     {
         let _ = (values, out);
         false
+    }
+}
+
+/// x86-64 kernels, for a CPU with AVX2 and F16C.
+///
+/// There is no compact arithmetic to call here, so an operation widens eight
+/// lanes to `f32`, computes, and rounds back once. `f32` carries more than twice
+/// the precision of either type, so for `+`, `-`, `*`, `/` and `√` that is the
+/// correctly rounded result, and it is how the `half` crate's operators compute
+/// theirs.
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+mod x86 {
+    use std::arch::is_x86_feature_detected;
+    use std::arch::x86_64::*;
+
+    use half::f16;
+
+    use super::{BinaryOp, Compact, Compare, same};
+
+    /// Lanes per vector of widened values.
+    const LANES: usize = 8;
+
+    fn supported() -> bool {
+        is_x86_feature_detected!("avx2") && is_x86_feature_detected!("f16c")
+    }
+
+    /// Widen eight encodings of `C` exactly.
+    #[inline]
+    #[target_feature(enable = "avx2,f16c")]
+    fn widen_lanes<C: Compact>(bits: __m128i) -> __m256 {
+        if same::<C, f16>() {
+            return _mm256_cvtph_ps(bits);
+        }
+        // `bf16` is the high half of an `f32`. A NaN is made quiet, as the
+        // scalar conversion makes it.
+        let wide = _mm256_castsi256_ps(_mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(bits)));
+        let nan = _mm256_cmp_ps::<_CMP_UNORD_Q>(wide, wide);
+        let quiet = _mm256_castsi256_ps(_mm256_set1_epi32(0x0040_0000));
+        _mm256_or_ps(wide, _mm256_and_ps(nan, quiet))
+    }
+
+    /// Round eight values to `C`, ties to even.
+    #[inline]
+    #[target_feature(enable = "avx2,f16c")]
+    fn narrow_lanes<C: Compact>(values: __m256) -> __m128i {
+        if same::<C, f16>() {
+            return _mm256_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(values);
+        }
+        let bits = _mm256_castps_si256(values);
+        let high = _mm256_srli_epi32::<16>(bits);
+        // Just under half a unit, or exactly half above an odd encoding.
+        let half = _mm256_add_epi32(
+            _mm256_set1_epi32(0x7FFF),
+            _mm256_and_si256(high, _mm256_set1_epi32(1)),
+        );
+        let rounded = _mm256_srli_epi32::<16>(_mm256_add_epi32(bits, half));
+        let quiet = _mm256_or_si256(high, _mm256_set1_epi32(0x0040));
+        let nan = _mm256_castps_si256(_mm256_cmp_ps::<_CMP_UNORD_Q>(values, values));
+        let wide = _mm256_blendv_epi8(rounded, quiet, nan);
+        _mm_packus_epi32(
+            _mm256_castsi256_si128(wide),
+            _mm256_extracti128_si256::<1>(wide),
+        )
+    }
+
+    // ---- loads and stores, with the ragged tail through a padded vector -------------
+
+    /// Lanes `i..i + 8` of `values` widened, zero-filling past the end.
+    #[inline]
+    #[target_feature(enable = "avx2,f16c")]
+    fn load<C: Compact>(values: &[C], i: usize) -> __m256 {
+        assert_eq!(size_of::<C>(), size_of::<u16>());
+        let values = &values[i..];
+        let mut padded = [0u16; LANES];
+        let from = if values.len() >= LANES {
+            values.as_ptr().cast::<u16>()
+        } else {
+            // SAFETY: both compact types are transparent over a `u16`.
+            unsafe {
+                let to = padded.as_mut_ptr();
+                std::ptr::copy_nonoverlapping(values.as_ptr().cast(), to, values.len());
+            }
+            padded.as_ptr()
+        };
+        // SAFETY: `from` has eight lanes to read.
+        widen_lanes::<C>(unsafe { _mm_loadu_si128(from.cast()) })
+    }
+
+    /// Round lanes into `out[i..i + 8]`, dropping those past the end.
+    #[inline]
+    #[target_feature(enable = "avx2,f16c")]
+    fn store<C: Compact>(out: &mut [C], i: usize, values: __m256) {
+        assert_eq!(size_of::<C>(), size_of::<u16>());
+        let bits = narrow_lanes::<C>(values);
+        let out = &mut out[i..];
+        // SAFETY: a full store has eight lanes to write, and a partial one
+        // writes as many as `out` holds. Any bits are a valid compact value.
+        unsafe {
+            if out.len() >= LANES {
+                _mm_storeu_si128(out.as_mut_ptr().cast(), bits);
+            } else {
+                let mut padded = [0u16; LANES];
+                _mm_storeu_si128(padded.as_mut_ptr().cast(), bits);
+                std::ptr::copy_nonoverlapping(padded.as_ptr().cast(), out.as_mut_ptr(), out.len());
+            }
+        }
+    }
+
+    // ---- conversions ---------------------------------------------------------------
+
+    pub(super) fn widen<C: Compact>(values: &[C], out: &mut [f32]) -> bool {
+        #[target_feature(enable = "avx2,f16c")]
+        fn run<C: Compact>(values: &[C], out: &mut [f32]) {
+            let whole = values.len() / LANES * LANES;
+            for i in (0..whole).step_by(LANES) {
+                let to = out[i..i + LANES].as_mut_ptr();
+                // SAFETY: the slice just taken holds eight lanes.
+                unsafe { _mm256_storeu_ps(to, load(values, i)) };
+            }
+            if whole < values.len() {
+                let mut padded = [0.0f32; LANES];
+                // SAFETY: `padded` holds eight lanes.
+                unsafe { _mm256_storeu_ps(padded.as_mut_ptr(), load(values, whole)) };
+                out[whole..].copy_from_slice(&padded[..values.len() - whole]);
+            }
+        }
+        assert_eq!(values.len(), out.len(), "widen: lengths differ");
+        // SAFETY: the features were just detected.
+        supported() && {
+            unsafe { run(values, out) };
+            true
+        }
+    }
+
+    pub(super) fn narrow<C: Compact>(values: &[f32], out: &mut [C]) -> bool {
+        #[target_feature(enable = "avx2,f16c")]
+        fn run<C: Compact>(values: &[f32], out: &mut [C]) {
+            let whole = values.len() / LANES * LANES;
+            for i in (0..whole).step_by(LANES) {
+                // SAFETY: the slice taken holds eight lanes.
+                store(out, i, unsafe {
+                    _mm256_loadu_ps(values[i..i + LANES].as_ptr())
+                });
+            }
+            if whole < values.len() {
+                let mut padded = [0.0f32; LANES];
+                padded[..values.len() - whole].copy_from_slice(&values[whole..]);
+                // SAFETY: `padded` holds eight lanes.
+                store(out, whole, unsafe { _mm256_loadu_ps(padded.as_ptr()) });
+            }
+        }
+        assert_eq!(values.len(), out.len(), "narrow: lengths differ");
+        // SAFETY: the features were just detected.
+        supported() && {
+            unsafe { run(values, out) };
+            true
+        }
+    }
+
+    // ---- elementwise -----------------------------------------------------------------
+
+    /// The right or left operand of a two-operand loop.
+    #[derive(Copy, Clone)]
+    enum Operand<'a, C> {
+        Slice(&'a [C]),
+        Right(C),
+        Left(C),
+    }
+
+    /// `out = f(values, operand)`, with the operands in their written order.
+    #[inline]
+    #[target_feature(enable = "avx2,f16c")]
+    fn zip<C: Compact>(
+        values: &[C],
+        operand: Operand<'_, C>,
+        out: &mut [C],
+        f: impl Fn(__m256, __m256) -> __m256,
+    ) {
+        let lanes = (0..out.len()).step_by(LANES);
+        match operand {
+            Operand::Slice(others) => {
+                for i in lanes {
+                    store(out, i, f(load(values, i), load(others, i)));
+                }
+            }
+            Operand::Right(scalar) => {
+                let scalar = _mm256_set1_ps(scalar.widen());
+                for i in lanes {
+                    store(out, i, f(load(values, i), scalar));
+                }
+            }
+            Operand::Left(scalar) => {
+                let scalar = _mm256_set1_ps(scalar.widen());
+                for i in lanes {
+                    store(out, i, f(scalar, load(values, i)));
+                }
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2,f16c")]
+    fn arithmetic<C: Compact>(a: &[C], b: Operand<'_, C>, op: BinaryOp, out: &mut [C]) {
+        match op {
+            BinaryOp::Add => zip(a, b, out, |x, y| _mm256_add_ps(x, y)),
+            BinaryOp::Sub => zip(a, b, out, |x, y| _mm256_sub_ps(x, y)),
+            BinaryOp::Mul => zip(a, b, out, |x, y| _mm256_mul_ps(x, y)),
+            BinaryOp::Div => zip(a, b, out, |x, y| _mm256_div_ps(x, y)),
+            BinaryOp::Rem => unreachable!("handled by the scalar loop"),
+        }
+    }
+
+    /// The smaller of each pair; `x` of equals, and the number beside a NaN.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn min(x: __m256, y: __m256) -> __m256 {
+        // `minps` gives its second operand for equals and for NaNs.
+        let keep = _mm256_cmp_ps::<_CMP_UNORD_Q>(x, x);
+        _mm256_blendv_ps(_mm256_min_ps(y, x), y, keep)
+    }
+
+    /// The larger of each pair; `x` of equals, and the number beside a NaN.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn max(x: __m256, y: __m256) -> __m256 {
+        // As in `min`.
+        let keep = _mm256_cmp_ps::<_CMP_UNORD_Q>(x, x);
+        _mm256_blendv_ps(_mm256_max_ps(y, x), y, keep)
+    }
+
+    #[target_feature(enable = "avx2,f16c")]
+    fn comparison<C: Compact>(a: &[C], b: Operand<'_, C>, op: Compare, out: &mut [C]) {
+        let one = _mm256_set1_ps(1.0);
+        match op {
+            Compare::Min => zip(a, b, out, |x, y| min(x, y)),
+            Compare::Max => zip(a, b, out, |x, y| max(x, y)),
+            Compare::MaxShare => zip(a, b, out, |x, y| {
+                let above = _mm256_cmp_ps::<_CMP_GT_OQ>(x, y);
+                let below = _mm256_cmp_ps::<_CMP_LT_OQ>(x, y);
+                let tie = _mm256_andnot_ps(_mm256_or_ps(above, below), _mm256_set1_ps(0.5));
+                _mm256_or_ps(_mm256_and_ps(above, one), tie)
+            }),
+            Compare::Less => zip(a, b, out, |x, y| {
+                _mm256_and_ps(_mm256_cmp_ps::<_CMP_LT_OQ>(x, y), one)
+            }),
+            Compare::LessEqual => zip(a, b, out, |x, y| {
+                _mm256_and_ps(_mm256_cmp_ps::<_CMP_LE_OQ>(x, y), one)
+            }),
+            Compare::Greater => zip(a, b, out, |x, y| {
+                _mm256_and_ps(_mm256_cmp_ps::<_CMP_GT_OQ>(x, y), one)
+            }),
+            Compare::GreaterEqual => zip(a, b, out, |x, y| {
+                _mm256_and_ps(_mm256_cmp_ps::<_CMP_GE_OQ>(x, y), one)
+            }),
+        }
+    }
+
+    fn scalar_operand<'a, C>(scalar: C, scalar_left: bool) -> Operand<'a, C> {
+        if scalar_left {
+            Operand::Left(scalar)
+        } else {
+            Operand::Right(scalar)
+        }
+    }
+
+    pub(super) fn binary<C: Compact>(a: &[C], b: &[C], op: BinaryOp, out: &mut [C]) -> bool {
+        assert!(a.len() == out.len() && b.len() == out.len());
+        // SAFETY: the features were just detected.
+        op != BinaryOp::Rem && supported() && {
+            unsafe { arithmetic(a, Operand::Slice(b), op, out) };
+            true
+        }
+    }
+
+    pub(super) fn broadcast<C: Compact>(
+        values: &[C],
+        scalar: C,
+        op: BinaryOp,
+        scalar_left: bool,
+        out: &mut [C],
+    ) -> bool {
+        assert_eq!(values.len(), out.len());
+        // SAFETY: the features were just detected.
+        op != BinaryOp::Rem && supported() && {
+            unsafe { arithmetic(values, scalar_operand(scalar, scalar_left), op, out) };
+            true
+        }
+    }
+
+    pub(super) fn compare<C: Compact>(a: &[C], b: &[C], op: Compare, out: &mut [C]) -> bool {
+        assert!(a.len() == out.len() && b.len() == out.len());
+        // SAFETY: the features were just detected.
+        supported() && {
+            unsafe { comparison(a, Operand::Slice(b), op, out) };
+            true
+        }
+    }
+
+    pub(super) fn compare_scalar<C: Compact>(
+        values: &[C],
+        scalar: C,
+        op: Compare,
+        scalar_left: bool,
+        out: &mut [C],
+    ) -> bool {
+        assert_eq!(values.len(), out.len());
+        // SAFETY: the features were just detected.
+        supported() && {
+            unsafe { comparison(values, scalar_operand(scalar, scalar_left), op, out) };
+            true
+        }
+    }
+
+    pub(super) fn clamp<C: Compact>(values: &[C], low: C, high: C, out: &mut [C]) -> bool {
+        #[target_feature(enable = "avx2,f16c")]
+        fn run<C: Compact>(values: &[C], low: C, high: C, out: &mut [C]) {
+            let high = _mm256_set1_ps(high.widen());
+            zip(values, Operand::Right(low), out, |x, low| {
+                min(max(x, low), high)
+            });
+        }
+        assert_eq!(values.len(), out.len());
+        // SAFETY: the features were just detected.
+        supported() && {
+            unsafe { run(values, low, high, out) };
+            true
+        }
+    }
+
+    pub(super) fn sqrt<C: Compact>(values: &[C], out: &mut [C]) -> bool {
+        #[target_feature(enable = "avx2,f16c")]
+        fn run<C: Compact>(values: &[C], out: &mut [C]) {
+            for i in (0..out.len()).step_by(LANES) {
+                store(out, i, _mm256_sqrt_ps(load(values, i)));
+            }
+        }
+        assert_eq!(values.len(), out.len());
+        // SAFETY: the features were just detected.
+        supported() && {
+            unsafe { run(values, out) };
+            true
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use half::bf16;
+
+        use super::*;
+
+        /// Bits, with every NaN alike: which operand's payload survives is not
+        /// specified.
+        fn bits<C: Compact>(value: C) -> u32 {
+            let wide = value.widen();
+            if wide.is_nan() {
+                u32::MAX
+            } else {
+                wide.to_bits()
+            }
+        }
+
+        fn check_conversions<C: Compact>() {
+            // Every rounding class: all encodings, their neighbours either side
+            // of the ties between them, and every exponent and sign.
+            let mut values = Vec::new();
+            for high in 0..=u16::MAX {
+                for low in [0, 1, 0x0FFF, 0x1000, 0x1001, 0x7FFF, 0x8000, 0x8001, 0xFFFF] {
+                    values.push(f32::from_bits(u32::from(high) << 16 | low));
+                }
+            }
+            values.truncate(values.len() - 3);
+            let mut narrowed = vec![C::narrow(0.0); values.len()];
+            assert!(narrow(&values, &mut narrowed));
+            let mut widened = vec![0.0f32; values.len()];
+            assert!(widen(&narrowed, &mut widened));
+            for ((&x, &c), &w) in values.iter().zip(&narrowed).zip(&widened) {
+                assert_eq!(bits(c), bits(C::narrow(x)), "narrowing {x:?}");
+                assert_eq!(w.to_bits(), c.widen().to_bits(), "widening {w:?}");
+            }
+        }
+
+        #[test]
+        fn conversions_match_the_scalar_rounding() {
+            if supported() {
+                check_conversions::<f16>();
+                check_conversions::<bf16>();
+            }
+        }
+
+        fn check_operations<C: Compact + crate::numbers::Real>() {
+            let special = [
+                0.0,
+                -0.0,
+                1.0,
+                -1.0,
+                0.333,
+                -2.75,
+                1e-7,
+                6e4,
+                -6e4,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                f32::NAN,
+                3e-39,
+            ];
+            let pairs: Vec<(C, C)> = special
+                .iter()
+                .flat_map(|&a| special.iter().map(move |&b| (C::narrow(a), C::narrow(b))))
+                .collect();
+            let (a, b): (Vec<C>, Vec<C>) = pairs.into_iter().unzip();
+            let mut out = vec![C::narrow(7.0); a.len()];
+            for op in [BinaryOp::Add, BinaryOp::Sub, BinaryOp::Mul, BinaryOp::Div] {
+                let scalar = |x: C, y: C| match op {
+                    BinaryOp::Add => x + y,
+                    BinaryOp::Sub => x - y,
+                    BinaryOp::Mul => x * y,
+                    _ => x / y,
+                };
+                assert!(binary(&a, &b, op, &mut out));
+                for i in 0..a.len() {
+                    assert_eq!(bits(out[i]), bits(scalar(a[i], b[i])), "{op:?} {i}");
+                }
+                for &s in &a {
+                    assert!(broadcast(&b, s, op, true, &mut out));
+                    for i in 0..b.len() {
+                        assert_eq!(bits(out[i]), bits(scalar(s, b[i])), "{op:?} left {i}");
+                    }
+                    assert!(broadcast(&b, s, op, false, &mut out));
+                    for i in 0..b.len() {
+                        assert_eq!(bits(out[i]), bits(scalar(b[i], s)), "{op:?} right {i}");
+                    }
+                }
+            }
+            for op in Compare::ALL {
+                assert!(compare(&a, &b, op, &mut out));
+                for i in 0..a.len() {
+                    assert_eq!(bits(out[i]), bits(op.value(a[i], b[i])), "{op:?} {i}");
+                }
+                for &s in &a {
+                    assert!(compare_scalar(&b, s, op, true, &mut out));
+                    for i in 0..b.len() {
+                        assert_eq!(bits(out[i]), bits(op.value(s, b[i])), "{op:?} left {i}");
+                    }
+                    assert!(compare_scalar(&b, s, op, false, &mut out));
+                    for i in 0..b.len() {
+                        assert_eq!(bits(out[i]), bits(op.value(b[i], s)), "{op:?} right {i}");
+                    }
+                }
+            }
+            assert!(sqrt(&a, &mut out));
+            for i in 0..a.len() {
+                let want = C::narrow(a[i].widen().sqrt());
+                assert_eq!(bits(out[i]), bits(want), "sqrt {i}");
+            }
+        }
+
+        #[test]
+        fn operations_match_the_scalar_operators() {
+            if supported() {
+                check_operations::<f16>();
+                check_operations::<bf16>();
+            }
+        }
     }
 }
 

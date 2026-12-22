@@ -10,7 +10,9 @@ use tensorcrate::optim::{AdaGrad, Adam, Momentum, Parameter, RmsProp, Rule, Sgd}
 use tensorcrate::tensors::fused::{
     self, Algebra, Builder, DType, Decl, Fusable, Instr, Mode, Program, ProgramError, Remap, Var,
 };
-use tensorcrate::tensors::{Analytic, BinaryOp, Compare, Host, Kernels, Matrix, Tensor, Vector};
+use tensorcrate::tensors::{
+    Analytic, Axis, BinaryOp, Compare, Host, Kernels, Matrix, Tensor, Vector,
+};
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
 use tensorcrate::tensors::Metal;
@@ -2290,4 +2292,119 @@ fn metal_views_feed_sums_epilogues_and_row_statistics() {
             &format!("row statistics, round {round}"),
         );
     }
+}
+
+// ---- the host's blocked, banded and split paths ------------------------------
+
+/// `run` on one thread and on all of them.
+fn on_any_threads<R>(mut run: impl FnMut() -> R) -> [R; 2] {
+    tensorcrate::set_host_threads(1);
+    let one = run();
+    tensorcrate::set_host_threads(0);
+    [one, run()]
+}
+
+#[test]
+fn transposed_and_stepped_operands_read_exactly_at_every_size() {
+    let mut rng = Lcg(71);
+    for (rows, cols) in [
+        (1, 9),
+        (8, 8),
+        (9, 17),
+        (23, 7),
+        (40, 129),
+        (300, 211),
+        (17, 2100),
+    ] {
+        let mut b = Builder::<f32>::new();
+        let x = b.input(Decl::matrix(DType::F32, (cols, rows)));
+        let y = b.input(Decl::matrix(DType::F32, (rows, cols)));
+        let xt = b.transpose(x, 0, 1);
+        let sum = b.add(xt, y);
+        b.output(sum, DType::F32);
+        let program = b.build().unwrap();
+
+        let x = Matrix::from_flat(cols, rows, rng.vector(rows * cols, -1.0, 1.0));
+        let y = Matrix::from_flat(rows, cols, rng.vector(rows * cols, -1.0, 1.0));
+        let want: Vec<f32> = (0..rows * cols)
+            .map(|i| x[(i % cols, i / cols)] + y[(i / cols, i % cols)])
+            .collect();
+        for got in on_any_threads(|| program.run::<Host>(&[&x, &y], &mut []).remove(0)) {
+            let got = got.into_matrix::<f32>();
+            assert_bits_eq(got.data(), &want, &format!("{rows}×{cols}"));
+        }
+    }
+}
+
+#[test]
+fn a_transposed_compact_operand_widens_exactly() {
+    let (rows, cols) = (37, 150);
+    let mut b = Builder::<f32>::new();
+    let x = b.input(Decl::matrix(DType::F16, (cols, rows)));
+    let xt = b.transpose(x, 0, 1);
+    let doubled = b.scale(xt, 2.0);
+    b.output(doubled, DType::F32);
+    let program = b.build().unwrap();
+    let values = Lcg(72).vector(rows * cols, -4.0, 4.0);
+    let values: Vec<f16> = values.into_iter().map(f16::from_f32).collect();
+    let x = Matrix::from_flat(cols, rows, values);
+    let got = program.run::<Host>(&[&x], &mut []).remove(0);
+    let got = got.into_matrix::<f32>();
+    for row in 0..rows {
+        for col in 0..cols {
+            assert_eq!(got[(row, col)], 2.0 * x[(col, row)].to_f32());
+        }
+    }
+}
+
+#[test]
+fn fused_sums_match_the_summed_output_bit_for_bit() {
+    let mut rng = Lcg(73);
+    for (rows, cols) in [
+        (1, 1),
+        (30, 17),
+        (31, 17),
+        (700, 65),
+        (3, 40_000),
+        (90_000, 5),
+        (900, 611),
+    ] {
+        let mut b = Builder::<f32>::new();
+        let x = b.input(Decl::matrix(DType::F32, (rows, cols)));
+        let e = b.unary(Analytic::Exp, x);
+        let shifted = b.shift(e, 0.25);
+        b.output(shifted, DType::F32);
+        let program = b.build().unwrap();
+        let x = Matrix::from_flat(rows, cols, rng.vector(rows * cols, -1.0, 1.0));
+        for axis in [Axis::Rows, Axis::Columns] {
+            let want = fused::with_mode(Mode::Unfused, || program.run_sum::<Host>(&[&x], axis));
+            for got in on_any_threads(|| program.run_sum::<Host>(&[&x], axis)) {
+                let what = format!("{rows}×{cols} {axis:?}");
+                assert_bits_eq(got.data(), want.data(), &what);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_product_and_its_row_statistics_do_not_depend_on_the_threads() {
+    let mut rng = Lcg(74);
+    let (rows, inner, cols) = (131, 300, 517);
+    let a = Matrix::from_flat(rows, inner, rng.vector(rows * inner, -1.0, 1.0));
+    let b = Matrix::from_flat(inner, cols, rng.vector(inner * cols, -1.0, 1.0));
+    let [one, all] = on_any_threads(|| a.matmul(&b));
+    assert_bits_eq(all.data(), one.data(), "product");
+    let mut sum = 0.0;
+    for p in 0..inner {
+        sum += f64::from(a[(130, p)]) * f64::from(b[(p, 516)]);
+    }
+    assert!((f64::from(one[(130, 516)]) - sum).abs() < 1e-4);
+    let wide = Matrix::from_flat(500, 400, rng.vector(200_000, -1.0, 1.0));
+    let [one, all] = on_any_threads(|| wide.moments_axis(Axis::Rows));
+    assert_bits_eq(all.means.data(), one.means.data(), "means");
+    assert_bits_eq(
+        all.sum_squared_deviations.data(),
+        one.sum_squared_deviations.data(),
+        "deviations",
+    );
 }

@@ -62,10 +62,12 @@
 //! closely, differing only in summation order.
 
 use std::fmt;
+use std::ops::Range;
 
 use num_traits::Float;
 
 use crate::numbers::{Coefficient, Real};
+use crate::parallel::Shared;
 use crate::tensors::{Analytic, Backend, BinaryOp, Host, Kernels, Matrix, Vector};
 
 pub mod special;
@@ -440,6 +442,9 @@ fn moments_of<T: Coefficient + Float>(values: &[T]) -> Moments<T> {
     }
 }
 
+/// Elements per thread for the moments of rows, a few microseconds of work.
+const ROW_MOMENTS_GRAIN: usize = 64 * 1024;
+
 /// Both passes along one axis of a row-major matrix.
 ///
 /// Along [`Axis::Rows`] each result owns a contiguous run, so this is the
@@ -477,12 +482,35 @@ pub(crate) fn axis_moments_of<T: Coefficient + Float>(
 
     match axis {
         Axis::Rows => {
-            let mut means = Vec::with_capacity(rows);
-            let mut deviations = Vec::with_capacity(rows);
-            for row in 0..rows {
-                let moments = moments_of(&data[row * cols..(row + 1) * cols]);
-                means.push(moments.mean);
-                deviations.push(moments.sum_squared_deviations);
+            let mut means = vec![T::zero(); rows];
+            let mut deviations = vec![T::zero(); rows];
+            let run = |range: Range<usize>, means: &mut [T], deviations: &mut [T]| {
+                let rows = data[range.start * cols..range.end * cols].chunks_exact(cols);
+                for ((mean, deviation), row) in means.iter_mut().zip(deviations).zip(rows) {
+                    let moments = moments_of(row);
+                    *mean = moments.mean;
+                    *deviation = moments.sum_squared_deviations;
+                }
+            };
+            if crate::parallel::plain_float::<T>() {
+                // Each row is folded whole, so the split changes no rounding.
+                let grain = ROW_MOMENTS_GRAIN.div_ceil(cols);
+                let (mean, deviation) =
+                    (Shared(means.as_mut_ptr()), Shared(deviations.as_mut_ptr()));
+                // SAFETY: `T` is a plain float, and the ranges are disjoint
+                // windows of both results.
+                unsafe {
+                    crate::parallel::for_ranges_unchecked(rows, grain, 1, |range| {
+                        let (start, len) = (range.start, range.len());
+                        run(
+                            range,
+                            std::slice::from_raw_parts_mut(mean.at(start), len),
+                            std::slice::from_raw_parts_mut(deviation.at(start), len),
+                        );
+                    });
+                }
+            } else {
+                run(0..rows, &mut means, &mut deviations);
             }
             AxisMoments {
                 count,

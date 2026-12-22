@@ -3636,7 +3636,11 @@ fn unfused<B: Kernels<T>, T: Real>(
 fn convert<T: Real, U: Real>(values: &[T]) -> Vec<U> {
     match same::<T, U>(values) {
         Some(values) => values.to_vec(),
-        None => values.iter().map(|&x| U::from_f64(x.into_f64())).collect(),
+        None => {
+            let mut out = vec![U::zero(); values.len()];
+            convert_into(values, &mut out);
+            out
+        }
     }
 }
 
@@ -3644,6 +3648,7 @@ fn convert<T: Real, U: Real>(values: &[T]) -> Vec<U> {
 fn convert_into<T: Real, U: Real>(values: &[T], out: &mut [U]) {
     match same::<T, U>(values) {
         Some(values) => out.copy_from_slice(values),
+        None if crate::compact::convert(values, out) => {}
         None => {
             for (out, &x) in out.iter_mut().zip(values) {
                 *out = U::from_f64(x.into_f64());
@@ -3763,16 +3768,6 @@ impl Slice<'_> {
         }
     }
 
-    #[inline]
-    fn get<T: Real>(&self, index: usize) -> T {
-        match self {
-            Slice::F32(values) => T::from_f64(f64::from(values[index])),
-            Slice::F16(values) => T::from_f64(values[index].to_f64()),
-            Slice::Bf16(values) => T::from_f64(values[index].to_f64()),
-            Slice::F64(values) => T::from_f64(values[index]),
-        }
-    }
-
     /// Convert `out.len()` contiguous elements from `start` into `out`.
     fn copy_into<T: Real>(&self, start: usize, out: &mut [T]) {
         let end = start + out.len();
@@ -3792,25 +3787,11 @@ impl Slice<'_> {
     /// repeated — a column broadcast; anything else, a strided walk. So no
     /// element pays more than an addition to find.
     fn gather<T: Real>(&self, start: usize, cols: usize, place: Place, out: &mut [T]) {
-        if place.in_order(cols) {
-            return self.copy_into(place.offset + start, out);
-        }
-        let mut offset = 0;
-        while offset < out.len() {
-            let (row, col) = ((start + offset) / cols, (start + offset) % cols);
-            let run = (cols - col).min(out.len() - offset);
-            let segment = &mut out[offset..offset + run];
-            let first = place.at(row, col);
-            match place.col {
-                1 => self.copy_into(first, segment),
-                0 => segment.fill(self.get(first)),
-                step => {
-                    for (k, out) in segment.iter_mut().enumerate() {
-                        *out = self.get(first + k * step);
-                    }
-                }
-            }
-            offset += run;
+        match self {
+            Slice::F32(values) => gather_from(values, start, cols, place, out),
+            Slice::F16(values) => gather_from(values, start, cols, place, out),
+            Slice::Bf16(values) => gather_from(values, start, cols, place, out),
+            Slice::F64(values) => gather_from(values, start, cols, place, out),
         }
     }
 
@@ -3823,6 +3804,126 @@ impl Slice<'_> {
             Slice::F64(values) => values.len(),
         }
     }
+}
+
+/// [`Slice::gather`] from storage of one type.
+fn gather_from<U: Real, T: Real>(
+    values: &[U],
+    start: usize,
+    cols: usize,
+    place: Place,
+    out: &mut [T],
+) {
+    if place.in_order(cols) {
+        let first = place.offset + start;
+        return convert_into(&values[first..first + out.len()], out);
+    }
+    if place.col > 1
+        && let Some(out) = same_mut::<T, U>(out)
+    {
+        return gather_strided(values, start, cols, place, out);
+    }
+    let mut offset = 0;
+    while offset < out.len() {
+        let (row, col) = ((start + offset) / cols, (start + offset) % cols);
+        let run = (cols - col).min(out.len() - offset);
+        let segment = &mut out[offset..offset + run];
+        let first = place.at(row, col);
+        match place.col {
+            1 => convert_into(&values[first..first + run], segment),
+            0 => segment.fill(T::from_f64(values[first].into_f64())),
+            step => {
+                // Collect a block in its own type, then convert it as one.
+                const BLOCK: usize = 64;
+                let mut block = [U::zero(); BLOCK];
+                let mut first = first;
+                for segment in segment.chunks_mut(BLOCK) {
+                    let block = &mut block[..segment.len()];
+                    for (slot, &x) in block.iter_mut().zip(values[first..].iter().step_by(step)) {
+                        *slot = x;
+                    }
+                    convert_into(block, segment);
+                    first += segment.len() * step;
+                }
+            }
+        }
+        offset += run;
+    }
+}
+
+/// [`gather_from`] for rows that step through storage — a transposed operand —
+/// without a conversion.
+///
+/// Neighbouring rows usually lie side by side in storage, so the rows of a tile
+/// are read a few columns at a time: each cache line gives every row its
+/// element before the walk leaves it.
+fn gather_strided<T: Real>(values: &[T], start: usize, cols: usize, place: Place, out: &mut [T]) {
+    /// Columns read together, few enough for their lines to share a cache set.
+    const BLOCK: usize = 8;
+    let step = place.col;
+    let walk = |row: usize, columns: Range<usize>, out: &mut [T]| {
+        if columns.is_empty() {
+            return;
+        }
+        let values = &values[place.at(row, columns.start)..];
+        assert!((columns.len() - 1) * step < values.len());
+        for (k, slot) in out[..columns.len()].iter_mut().enumerate() {
+            // SAFETY: `k * step` is at most the index just checked.
+            *slot = unsafe { *values.get_unchecked(k * step) };
+        }
+    };
+    let (first, col) = (start / cols, start % cols);
+    // Up to the first whole row, the whole rows, and what is left.
+    let head = if col == 0 {
+        0
+    } else {
+        (cols - col).min(out.len())
+    };
+    let (head, body) = out.split_at_mut(head);
+    walk(first, col..col + head.len(), head);
+    let first = first + usize::from(col != 0);
+    let rows = body.len() / cols;
+    let (body, tail) = body.split_at_mut(rows * cols);
+    for (band, body) in body.chunks_mut(BLOCK * cols).enumerate() {
+        let first = first + band * BLOCK;
+        let rows = body.len() / cols;
+        let done = transpose_band(values, first, cols, place, body);
+        let block = if rows == 1 { cols } else { BLOCK };
+        for start in (done..cols).step_by(block) {
+            let columns = start..(start + block).min(cols);
+            for (k, row) in body.chunks_exact_mut(cols).enumerate() {
+                walk(first + k, columns.clone(), &mut row[columns.clone()]);
+            }
+        }
+    }
+    walk(first + rows, 0..tail.len(), tail);
+}
+
+/// Gather the leading columns of the rows from `first` on that fill `out` as
+/// transposed blocks, returning how many: none unless the build has a kernel for
+/// `T`, and there are eight rows side by side in storage.
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+fn transpose_band<T: Real>(
+    values: &[T],
+    first: usize,
+    cols: usize,
+    place: Place,
+    out: &mut [T],
+) -> usize {
+    use crate::simd::transpose_f32::{BLOCK, eight_rows};
+    let from = place.at(first, 0);
+    if out.len() != BLOCK * cols || (1..BLOCK).any(|k| place.at(first + k, 0) != from + k) {
+        return 0;
+    }
+    match (same::<T, f32>(&values[from..]), same_mut::<T, f32>(out)) {
+        (Some(values), Some(out)) => eight_rows(values, place.col, cols, out),
+        _ => 0,
+    }
+}
+
+#[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+fn transpose_band<T: Real>(_: &[T], _: usize, _: usize, _: Place, _: &mut [T]) -> usize {
+    0
 }
 
 impl SliceMut<'_> {
@@ -4199,24 +4300,32 @@ fn interpret<T: Real>(
     inputs: &[Slice<'_>],
     outputs: &mut [SliceMut<'_>],
 ) {
-    let (shape, len) = (space.shape, space.len());
     let plan = Plan::new(program, space, inputs, outputs);
+    interpret_range(program, space.shape, inputs, outputs, &plan, 0..space.len());
+}
+
+/// [`interpret`] over the elements `range` of the space, whose results fill
+/// `outputs` from their start.
+fn interpret_range<T: Real>(
+    program: &Program<T>,
+    shape: (usize, usize),
+    inputs: &[Slice<'_>],
+    outputs: &mut [SliceMut<'_>],
+    plan: &Plan,
+    range: Range<usize>,
+) {
+    let len = range.len();
     // One physical tile per register, plus a spare that receives each result
     // so an instruction may overwrite one of its own operands.
     let physical = program.registers + 1;
-    let tile_len = tile_len::<T>(physical, len);
+    let tile_len = plan
+        .tile_len(tile_len::<T>(physical, len), shape.1)
+        .min(len.max(1));
     let grain = parallel_grain(program, tile_len);
     if len < 2 * grain || crate::parallel::threads() <= 1 || !crate::parallel::plain_float::<T>() {
         with_scratch::<T, _>(physical * tile_len, |scratch| {
             run_tiles(
-                program,
-                shape,
-                inputs,
-                outputs,
-                &plan,
-                scratch,
-                tile_len,
-                0..len,
+                program, shape, inputs, outputs, plan, scratch, tile_len, range,
             )
         });
         return;
@@ -4230,21 +4339,22 @@ fn interpret<T: Real>(
     // SAFETY: `T` is a plain float; each range writes only its own window of
     // each output; the program, plan and inputs are only read.
     unsafe {
-        crate::parallel::for_ranges_unchecked(len, grain, tile_len, |range| {
+        crate::parallel::for_ranges_unchecked(len, grain, tile_len, |part| {
             let mut outputs: Vec<SliceMut<'_>> = windows
                 .iter()
-                .map(|window| window.slice(range.clone()))
+                .map(|window| window.slice(part.clone()))
                 .collect();
+            let part = range.start + part.start..range.start + part.end;
             with_scratch::<T, _>(physical * tile_len, |scratch| {
                 run_tiles(
                     program,
                     shape,
                     inputs,
                     &mut outputs,
-                    &plan,
+                    plan,
                     scratch,
                     tile_len,
-                    range,
+                    part,
                 )
             });
         });
@@ -4279,9 +4389,8 @@ fn parallel_grain<T>(program: &Program<T>, tile_len: usize) -> usize {
     elements.div_ceil(tile_len).max(1) * tile_len
 }
 
-/// The tile loop of [`interpret`] over the elements `range` — a whole number
-/// of tiles from the start of the space — with `scratch` holding one `tile_len`
-/// tile per physical register. `outputs` are the windows `range` of the
+/// The tile loop of [`interpret`] over the elements `range` of the space, with
+/// `scratch` holding one `tile_len` tile per physical register. `outputs` are the windows `range` of the
 /// program's outputs.
 #[allow(clippy::too_many_arguments)]
 fn run_tiles<T: Real>(
@@ -4556,6 +4665,22 @@ impl Plan {
     }
 }
 
+impl Plan {
+    /// Elements per tile given `tile`, the length that suits the registers.
+    ///
+    /// A load that steps through storage along a row reads a cache line per
+    /// element, and the rows next to it want the rest of those lines. So its
+    /// tiles are bands of whole rows, at least eight where that is not too long.
+    fn tile_len(&self, tile: usize, cols: usize) -> usize {
+        const ROWS: usize = 8;
+        let band = ROWS * cols;
+        if band == 0 || band > MAX_TILE || self.places.iter().all(|place| place.col <= 1) {
+            return tile;
+        }
+        (tile / band).max(1) * band
+    }
+}
+
 /// Retire an instruction's result: a constant (`Ok`), or a tensor (`Err`) —
 /// written either into the spare tile, which becomes `dst`'s tile while `dst`'s
 /// old one becomes the spare, or, when the plan sent it there, into an output,
@@ -4771,6 +4896,126 @@ pub(crate) fn host<T: Real>(
     updated: &mut [Sink<'_, Host>],
 ) -> Vec<Fresh<Host>> {
     interpret_on(program, space, inputs, updated)
+}
+
+/// The [`Host`] entry point for [`Kernels::fused_sum`].
+///
+/// The output is computed a band of rows at a time and summed while it is still
+/// in cache, so it is never stored whole. The bands go through the kernels
+/// [`axis_sum`] runs, in the same order, so the totals are the same bit for bit.
+pub(crate) fn host_sum<T: Element>(
+    program: &Program<T>,
+    space: &Space,
+    inputs: &[Source<'_, Host>],
+    axis: Axis,
+) -> Vector<T, Host> {
+    let (rows, cols) = space.shape;
+    #[cfg(all(feature = "simd", any(target_arch = "aarch64", target_arch = "x86_64")))]
+    if super::simd_dispatch::sums_in_bands::<T>(rows, cols) {
+        let inputs: Vec<Slice<'_>> = inputs.iter().map(Source::slice).collect();
+        return match axis {
+            Axis::Rows => banded_row_sums(program, space, &inputs),
+            Axis::Columns => banded_column_sums(program, space, &inputs),
+        };
+    }
+    let data = interpret_on(program, space, inputs, &mut []).remove(0);
+    axis_sum(Output::new(&[rows, cols], data).into_matrix::<T>(), axis)
+}
+
+/// Elements of a fused sum one thread computes before summing them.
+#[cfg(all(feature = "simd", any(target_arch = "aarch64", target_arch = "x86_64")))]
+const BAND: usize = 16 * 1024;
+
+/// Values of an element type as a program output.
+#[cfg(all(feature = "simd", any(target_arch = "aarch64", target_arch = "x86_64")))]
+fn output_of<T: Element>(values: &mut [T]) -> SliceMut<'_> {
+    match T::DTYPE {
+        DType::F32 => SliceMut::F32(same_mut(values).expect("f32")),
+        DType::F16 => SliceMut::F16(same_mut(values).expect("f16")),
+        DType::Bf16 => SliceMut::Bf16(same_mut(values).expect("bf16")),
+        DType::F64 => SliceMut::F64(same_mut(values).expect("f64")),
+    }
+}
+
+/// Each row's sum: every thread computes and sums bands of its own.
+#[cfg(all(feature = "simd", any(target_arch = "aarch64", target_arch = "x86_64")))]
+fn banded_row_sums<T: Element>(
+    program: &Program<T>,
+    space: &Space,
+    inputs: &[Slice<'_>],
+) -> Vector<T, Host> {
+    let (rows, cols) = space.shape;
+    let plan = Plan::new(program, space, inputs, &mut [output_of::<T>(&mut [])]);
+    let ones = vec![T::one(); cols];
+    let mut totals = vec![T::zero(); rows];
+
+    let band_rows = (BAND / cols).clamp(1, rows);
+    let physical = program.registers + 1;
+    let band = band_rows * cols;
+    let tile_len = plan.tile_len(tile_len::<T>(physical, band), cols).min(band);
+    let registers = physical * tile_len;
+    let grain = parallel_grain(program, tile_len).div_ceil(cols);
+    let base = Shared(totals.as_mut_ptr());
+    // SAFETY: `T` is a plain float; each range writes only its own totals; the
+    // program, plan and inputs are only read.
+    unsafe {
+        crate::parallel::for_ranges_unchecked(rows, grain, band_rows, |part| {
+            with_scratch::<T, _>(registers + band_rows * cols, |scratch| {
+                let (scratch, values) = scratch.split_at_mut(registers);
+                for first in part.clone().step_by(band_rows) {
+                    let band = band_rows.min(part.end - first);
+                    let values = &mut values[..band * cols];
+                    run_tiles(
+                        program,
+                        space.shape,
+                        inputs,
+                        &mut [output_of(values)],
+                        &plan,
+                        scratch,
+                        tile_len,
+                        first * cols..(first + band) * cols,
+                    );
+                    let totals = std::slice::from_raw_parts_mut(base.at(first), band);
+                    super::simd_dispatch::dot_rows(values, &ones, totals);
+                }
+            });
+        });
+    }
+    Vector::new(totals)
+}
+
+/// Each column's sum. The rows accumulate in order, on one thread, so the bands
+/// are longer when several threads compute them.
+#[cfg(all(feature = "simd", any(target_arch = "aarch64", target_arch = "x86_64")))]
+fn banded_column_sums<T: Element>(
+    program: &Program<T>,
+    space: &Space,
+    inputs: &[Slice<'_>],
+) -> Vector<T, Host> {
+    let (rows, cols) = space.shape;
+    let plan = Plan::new(program, space, inputs, &mut [output_of::<T>(&mut [])]);
+    let band = match crate::parallel::threads() {
+        1 => BAND,
+        threads => 4 * BAND * threads.min(8),
+    };
+    let band_rows = (band / cols).clamp(1, rows);
+    let ones = vec![T::one(); band_rows];
+    let mut totals = vec![T::zero(); cols];
+    let mut values = vec![T::zero(); band_rows * cols];
+    for first in (0..rows).step_by(band_rows) {
+        let band = band_rows.min(rows - first);
+        let values = &mut values[..band * cols];
+        interpret_range(
+            program,
+            space.shape,
+            inputs,
+            &mut [output_of(values)],
+            &plan,
+            first * cols..(first + band) * cols,
+        );
+        super::simd_dispatch::accumulate_rows(&ones[..band], values, &mut totals);
+    }
+    Vector::new(totals)
 }
 
 /// The [`Metal`](super::Metal) entry point for [`Kernels::fused`]: one

@@ -1626,6 +1626,18 @@ impl<T: Real> Kernels<T> for Host {
         fused::host(program, space, inputs, updated)
     }
 
+    fn fused_sum(
+        program: &Program<T>,
+        space: &Space,
+        inputs: &[Source<'_, Self>],
+        axis: Axis,
+    ) -> Vector<T, Self>
+    where
+        T: fused::Element,
+    {
+        fused::host_sum(program, space, inputs, axis)
+    }
+
     fn matmul_epilogue(
         program: &Program<T>,
         space: &Space,

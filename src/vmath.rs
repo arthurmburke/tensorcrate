@@ -412,6 +412,16 @@ pub(crate) fn unary(op: Analytic, values: &[f32], out: &mut [f32]) {
     // Without FMA in the baseline, `mul_add` is a library call per lane; with
     // it, the same loops compile to vector FMAs. Same results either way.
     #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512dq") {
+        #[target_feature(enable = "avx512f,avx512dq,avx2,fma")]
+        unsafe fn unary_avx512(op: Analytic, values: &[f32], out: &mut [f32]) {
+            unary_loops(op, values, out)
+        }
+        // SAFETY: the features were just detected, and AVX-512 implies AVX2 and
+        // FMA.
+        return unsafe { unary_avx512(op, values, out) };
+    }
+    #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
         #[target_feature(enable = "avx2,fma")]
         unsafe fn unary_fma(op: Analytic, values: &[f32], out: &mut [f32]) {
@@ -523,19 +533,9 @@ pub(crate) fn unary_slice<T: Real>(op: Analytic, values: &[T], out: &mut [T]) {
         let mut result = [0.0f32; BLOCK];
         for (values, out) in values.chunks(BLOCK).zip(out.chunks_mut(BLOCK)) {
             let n = values.len();
-            for (w, &x) in wide.iter_mut().zip(values) {
-                *w = x.into_f64() as f32;
-            }
+            crate::compact::convert(values, &mut wide[..n]);
             unary(op, &wide[..n], &mut result[..n]);
-            if let Some(out) = slice_as_mut::<T, f16>(out) {
-                for (o, &y) in out.iter_mut().zip(&result[..n]) {
-                    *o = f16::from_f32(y);
-                }
-            } else if let Some(out) = slice_as_mut::<T, bf16>(out) {
-                for (o, &y) in out.iter_mut().zip(&result[..n]) {
-                    *o = bf16::from_f32(y);
-                }
-            }
+            crate::compact::convert(&result[..n], out);
         }
         return;
     }

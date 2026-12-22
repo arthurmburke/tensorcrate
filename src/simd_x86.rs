@@ -1295,12 +1295,145 @@ macro_rules! x86_kernels {
                 }
             }
 
+            /// The product a few rows and two vectors of columns at a time, held
+            /// in registers while the inner dimension runs.
+            ///
+            /// Every element accumulates the same terms in the same order, with
+            /// the same rounding, as in [`matmul_rows_avx`], so the two agree bit
+            /// for bit.
+            ///
             /// # Safety
             ///
             /// The CPU must support `avx2` and `fma`, and the slices must have the
             /// lengths the safe entry point checks before calling this.
             #[target_feature(enable = "avx2,fma")]
             unsafe fn matmul_avx(a: &[$t], b: &[$t], m: usize, k: usize, n: usize, out: &mut [$t]) {
+                /// Terms accumulated before moving to the next columns: a packed
+                /// panel of them fills half of a 32 KB L1 cache.
+                const DEPTH: usize = 256;
+                const ROWS: usize = 6;
+                const WIDTH: usize = 2 * $avx_lanes;
+                // For a few rows, streaming through `b` once beats walking down
+                // its columns.
+                if m < 4 {
+                    return matmul_rows_avx(a, b, m, k, n, 0, out);
+                }
+                let mut panel = [const { std::mem::MaybeUninit::<$t>::uninit() }; DEPTH * WIDTH];
+                let panel = panel.as_mut_ptr().cast::<$t>();
+                // A small `b` stays in L1 as it lies; a larger one is copied a
+                // panel at a time, so its rows do not evict each other.
+                let pack = k * n * size_of::<$t>() > 16 * 1024;
+                let vectors = n / $avx_lanes * $avx_lanes;
+                for depth in (0..k).step_by(DEPTH) {
+                    let terms = DEPTH.min(k - depth);
+                    let mut j = 0;
+                    while j < vectors {
+                        let width = WIDTH.min(vectors - j);
+                        let mut from = b.as_ptr().add(depth * n + j);
+                        let mut stride = n;
+                        if pack {
+                            for p in 0..terms {
+                                let (row, to) = (from.add(p * n), panel.add(p * width));
+                                $avx_store(to, $avx_load(row));
+                                if width == WIDTH {
+                                    $avx_store(to.add($avx_lanes), $avx_load(row.add($avx_lanes)));
+                                }
+                            }
+                            (from, stride) = (panel.cast_const(), width);
+                        }
+                        let mut i = 0;
+                        while i < m {
+                            let rows = ROWS.min(m - i);
+                            let left = a.as_ptr().add(i * k + depth);
+                            let to = out.as_mut_ptr().add(i * n + j);
+                            macro_rules! block {
+                                ($rows:literal) => {
+                                    if width == WIDTH {
+                                        block_avx::<$rows, 2>(left, k, from, stride, terms, to, n)
+                                    } else {
+                                        block_avx::<$rows, 1>(left, k, from, stride, terms, to, n)
+                                    }
+                                };
+                            }
+                            match rows {
+                                6 => block!(6),
+                                5 => block!(5),
+                                4 => block!(4),
+                                3 => block!(3),
+                                2 => block!(2),
+                                _ => block!(1),
+                            }
+                            i += rows;
+                        }
+                        j += width;
+                    }
+                }
+                if vectors < n {
+                    matmul_rows_avx(a, b, m, k, n, vectors, out);
+                }
+            }
+
+            /// Add `terms` products into the `ROWS × COLS`-vector block at `out`.
+            ///
+            /// # Safety
+            ///
+            /// The CPU must support `avx2` and `fma`. With rows `a_stride`,
+            /// `b_stride` and `out_stride` apart, `a` must hold `ROWS × terms`
+            /// elements, and `b` `terms` and `out` `ROWS` rows of `COLS` vectors.
+            #[inline]
+            #[target_feature(enable = "avx2,fma")]
+            unsafe fn block_avx<const ROWS: usize, const COLS: usize>(
+                a: *const $t,
+                a_stride: usize,
+                b: *const $t,
+                b_stride: usize,
+                terms: usize,
+                out: *mut $t,
+                out_stride: usize,
+            ) {
+                let mut sums = [[$avx_zero(); COLS]; ROWS];
+                for (r, sums) in sums.iter_mut().enumerate() {
+                    for (c, sum) in sums.iter_mut().enumerate() {
+                        *sum = $avx_load(out.add(r * out_stride + c * $avx_lanes));
+                    }
+                }
+                for p in 0..terms {
+                    let mut right = [$avx_zero(); COLS];
+                    for (c, right) in right.iter_mut().enumerate() {
+                        *right = $avx_load(b.add(p * b_stride + c * $avx_lanes));
+                    }
+                    for (r, sums) in sums.iter_mut().enumerate() {
+                        let left = $avx_set1(*a.add(r * a_stride + p));
+                        for (sum, &right) in sums.iter_mut().zip(&right) {
+                            *sum = $avx_fma(left, right, *sum);
+                        }
+                    }
+                }
+                for (r, sums) in sums.iter().enumerate() {
+                    for (c, &sum) in sums.iter().enumerate() {
+                        $avx_store(out.add(r * out_stride + c * $avx_lanes), sum);
+                    }
+                }
+            }
+
+            /// The product a row at a time, over the columns from `first` on.
+            /// The columns past the last whole vector round each product and sum
+            /// separately.
+            ///
+            /// # Safety
+            ///
+            /// The CPU must support `avx2` and `fma`, and the slices must have the
+            /// lengths the safe entry point checks before calling this.
+            #[target_feature(enable = "avx2,fma")]
+            unsafe fn matmul_rows_avx(
+                a: &[$t],
+                b: &[$t],
+                m: usize,
+                k: usize,
+                n: usize,
+                first: usize,
+                out: &mut [$t],
+            ) {
                 for i in 0..m {
                     let arow = i * k;
                     let orow = i * n;
@@ -1308,7 +1441,7 @@ macro_rules! x86_kernels {
                         let value = *a.get_unchecked(arow + p);
                         let broadcast = $avx_set1(value);
                         let brow = p * n;
-                        let mut j = 0;
+                        let mut j = first;
                         while j + $avx_lanes <= n {
                             let rhs = $avx_load(b.as_ptr().add(brow + j));
                             let current = $avx_load(out.as_ptr().add(orow + j));
@@ -1380,6 +1513,37 @@ macro_rules! x86_kernels {
                         assert!((avx - expected).abs() <= tolerance);
                     }
                 }
+
+                /// The blocked product, packed or not, accumulates every element as
+                /// the plain row loop does.
+                #[test]
+                fn the_blocked_product_matches_the_row_loop_bit_for_bit() {
+                    if !has_avx2_fma() {
+                        return;
+                    }
+                    let fill = |len: usize, seed: usize| -> Vec<$t> {
+                        (0..len)
+                            .map(|i| ((i * 7919 + seed) % 1009) as $t / 311.0 - 1.6)
+                            .collect()
+                    };
+                    for m in [1, 3, 4, 6, 7, 11, 17] {
+                        for k in [0, 1, 5, 256, 300, 513] {
+                            for n in [1, 3, 4, 7, 8, 12, 16, 23, 24, 41, 70] {
+                                let (a, b) = (fill(m * k, 1), fill(k * n, 2));
+                                let mut blocked = fill(m * n, 3);
+                                let mut rows = blocked.clone();
+                                unsafe {
+                                    matmul_avx(&a, &b, m, k, n, &mut blocked);
+                                    matmul_rows_avx(&a, &b, m, k, n, 0, &mut rows);
+                                }
+                                let bits = |values: &[$t]| -> Vec<_> {
+                                    values.iter().map(|x| x.to_bits()).collect()
+                                };
+                                assert_eq!(bits(&blocked), bits(&rows), "{m}×{k}×{n}");
+                            }
+                        }
+                    }
+                }
             }
         }
     };
@@ -1427,6 +1591,104 @@ x86_kernels! {
     sse_and = _mm_and_pd, sse_andnot = _mm_andnot_pd, sse_or = _mm_or_pd,
     sse_cmplt = _mm_cmplt_pd, sse_cmple = _mm_cmple_pd,
     sse_cmpunord = _mm_cmpunord_pd
+}
+
+/// Transposing blocks of `f32`s.
+pub mod transpose_f32 {
+    use core::arch::x86_64::*;
+    use std::arch::is_x86_feature_detected;
+
+    /// The rows and columns of a block.
+    pub const BLOCK: usize = 8;
+
+    /// Write the transpose of the 8×8 blocks side by side in `values` — eight
+    /// adjacent elements every `step`, for `cols` columns — as eight rows of
+    /// `cols` in `out`, returning how many columns it wrote: every whole block,
+    /// or none without AVX.
+    pub fn eight_rows(values: &[f32], step: usize, cols: usize, out: &mut [f32]) -> usize {
+        let whole = cols / BLOCK * BLOCK;
+        if whole == 0 || !is_x86_feature_detected!("avx") {
+            return 0;
+        }
+        assert!(
+            (whole - 1) * step + BLOCK <= values.len(),
+            "transpose: past the input"
+        );
+        assert!(out.len() >= BLOCK * cols, "transpose: past the output");
+        // SAFETY: AVX was just detected and the extents just checked.
+        unsafe { eight_rows_avx(values.as_ptr(), step, cols, whole, out.as_mut_ptr()) };
+        whole
+    }
+
+    /// # Safety
+    ///
+    /// The CPU must support `avx`, `values` must hold eight elements every
+    /// `step` for `whole` columns, and `out` eight rows of `cols`.
+    #[target_feature(enable = "avx")]
+    unsafe fn eight_rows_avx(
+        values: *const f32,
+        step: usize,
+        cols: usize,
+        whole: usize,
+        out: *mut f32,
+    ) {
+        for block in (0..whole).step_by(BLOCK) {
+            let row = |k: usize| unsafe { _mm256_loadu_ps(values.add((block + k) * step)) };
+            let pairs = |a, b| (_mm256_unpacklo_ps(a, b), _mm256_unpackhi_ps(a, b));
+            let (a0, a1) = pairs(row(0), row(1));
+            let (a2, a3) = pairs(row(2), row(3));
+            let (a4, a5) = pairs(row(4), row(5));
+            let (a6, a7) = pairs(row(6), row(7));
+            let fours = |a, b| {
+                (
+                    _mm256_shuffle_ps::<0x44>(a, b),
+                    _mm256_shuffle_ps::<0xEE>(a, b),
+                )
+            };
+            let (b0, b1) = fours(a0, a2);
+            let (b2, b3) = fours(a1, a3);
+            let (b4, b5) = fours(a4, a6);
+            let (b6, b7) = fours(a5, a7);
+            for (k, (low, high)) in [(b0, b4), (b1, b5), (b2, b6), (b3, b7)]
+                .into_iter()
+                .enumerate()
+            {
+                unsafe {
+                    _mm256_storeu_ps(
+                        out.add(k * cols + block),
+                        _mm256_permute2f128_ps::<0x20>(low, high),
+                    );
+                    _mm256_storeu_ps(
+                        out.add((k + 4) * cols + block),
+                        _mm256_permute2f128_ps::<0x31>(low, high),
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn blocks_transpose_and_leave_the_ragged_columns() {
+            let (step, cols) = (11, 19);
+            let values: Vec<f32> = (0..step * cols).map(|i| i as f32).collect();
+            let mut out = vec![-1.0; BLOCK * cols];
+            let wrote = eight_rows(&values, step, cols, &mut out);
+            assert!(wrote == 16 || !is_x86_feature_detected!("avx"));
+            for (i, &x) in out.iter().enumerate() {
+                let (row, col) = (i / cols, i % cols);
+                let want = if col < wrote {
+                    values[col * step + row]
+                } else {
+                    -1.0
+                };
+                assert_eq!(x, want, "({row}, {col})");
+            }
+        }
+    }
 }
 
 pub mod fft_f32 {
