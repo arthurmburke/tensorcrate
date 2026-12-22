@@ -12,7 +12,6 @@ When adding an algebraic operation:
 
 - Add unit tests for new behavior.
 - Add benchmarks for new behavior.
-- Document any performance regression.
 
 ## Git and Worktrees
 
@@ -29,16 +28,15 @@ When adding an algebraic operation:
 
 Before handing off a change, run:
 
-- `cargo test`
+- `cargo test --workspace`
 - `cargo fmt --check`
 - `cargo clippy --all-targets --all-features`
 
 For performance-sensitive changes, also run:
 
 - `cargo bench --bench nn_ops`
-- `cargo test --release --bench nn_ops`
 
-Test relevant feature combinations, including `--no-default-features`, `--features simd`, and Metal builds on macOS.
+Test relevant feature combinations, including `--no-default-features` and `--no-default-features --features simd`. The default features already include `simd` and `metal`.
 
 ## Backend Consistency
 
@@ -46,22 +44,14 @@ When changing tensor operations, keep the host, SIMD, and Metal implementations 
 
 Changes involving Metal must update and test both the Rust dispatch code and the corresponding `.metal` shaders.
 
+Never read `metal/kernel.metal` whole. Search it, or read only the lines you need.
+
 Changes involving fusion must cover:
 
 - The fused operation.
 - The unfused kernel path.
 - `math!` expansion.
 - Host and Metal behavior where supported.
-
-## Repository Areas
-
-- `src/tensors/`: tensor types, operations, algebraic traits, kernels, and fusion.
-- `src/numbers/`: numeric and coefficient types.
-- `src/metal/` and `metal/`: Metal backend and shaders.
-- `macros/`: `math!` parsing and expansion.
-- `fusion/`: fusion graph optimization and scheduling.
-- `tests/`: integration and regression tests.
-- `benches/`: performance benchmarks.
 
 ## Performance Changes
 
