@@ -27,14 +27,18 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
-use super::super::{Axis, Kernels, Matrix, Vector};
-use super::{
-    Algebra, BinaryOp, Builder, CostModel, DType, Decl, Element, Fusable, FusableMut, MAX_INPUTS,
-    Meta, Node, Output, Place, Program, ProgramError, Remap, Var, algebra, axis_sum, dtype_of,
-    load_unfused, narrow,
-};
+use tensorcrate_fusion::CostModel;
+
+use super::builder::{Builder, Decl, Meta, Node, Var};
+use super::operand::{Element, Fusable, FusableMut};
+use super::optimize::{Algebra, algebra};
+use super::program::{DType, MAX_INPUTS, Program, ProgramError, Remap, dtype_of};
+use super::rows::axis_sum;
+use super::unfused::{load_unfused, narrow};
+use super::view::{Output, Place};
 use crate::numbers::Real;
 use crate::tensors::layout::{Dims, broadcast_shape};
+use crate::tensors::{Axis, BinaryOp, Kernels, Matrix, Vector};
 
 /// What a kernel of a [`Graph`] reads or writes besides its program's own
 /// constants.
