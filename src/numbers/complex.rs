@@ -83,7 +83,7 @@ impl<T: Copy + Neg<Output = T>> Conj for Complex<T> {
 impl<T: Float + Coefficient> Complex<T> {
     /// The magnitude `|z| = √(a² + b²)`.
     pub fn abs(self) -> T {
-        self.norm_sqr().sqrt()
+        self.real.hypot(self.im)
     }
 
     /// The argument (phase) in radians, in `(−π, π]`.
@@ -94,11 +94,20 @@ impl<T: Float + Coefficient> Complex<T> {
     /// The principal square root: the root with non-negative real part, whose
     /// imaginary part takes the sign of `self.im`.
     pub fn sqrt(self) -> Self {
+        if self.is_zero() {
+            return Complex::constant(T::zero());
+        }
         let two = T::one() + T::one();
-        let r = self.abs();
-        // Clamp at zero: rounding can make these marginally negative.
-        let re = ((r + self.real) / two).max(T::zero()).sqrt();
-        let im = ((r - self.real) / two).max(T::zero()).sqrt();
+        // The larger part adds `|z|` and `|a|`; the smaller follows from
+        // `2·re·im = b`. Subtracting instead would cancel for `|b| ≪ |a|`.
+        // Halving first keeps the sum in range.
+        let large = (self.abs() / two + self.real.abs() / two).sqrt();
+        let small = self.im.abs() / (two * large);
+        let (re, im) = if self.real >= T::zero() {
+            (large, small)
+        } else {
+            (small, large)
+        };
         Complex::new(re, if self.im < T::zero() { -im } else { im })
     }
 }
@@ -284,11 +293,30 @@ impl<T: Float> Cos for Complex<T> {
     }
 }
 
+/// Where `|tanh x|` rounds to one. Past it `sinh` and `cosh` agree, and their
+/// quotient would overflow long before they do.
+fn hyperbolic_limit<T: Float>() -> T {
+    let two = T::one() + T::one();
+    T::one() - T::epsilon().ln() / two
+}
+
+/// `Im tanh(x + iy)` for `x` past [`hyperbolic_limit`]: `4·sin y·cos y·e^(−2|x|)`.
+fn hyperbolic_tail<T: Float>(x: T, y: T) -> T {
+    let two = T::one() + T::one();
+    two * two * y.sin() * y.cos() * (-two * x.abs()).exp()
+}
+
 impl<T: Float> Tan for Complex<T> {
     type Output = Complex<T>;
     /// `tan(a + bi) = (sin 2a + i·sinh 2b) / (cos 2a + cosh 2b)`.
     fn tan(self) -> Complex<T> {
         let two = T::one() + T::one();
+        if self.im.abs() > hyperbolic_limit::<T>() {
+            return Complex::new(
+                hyperbolic_tail(self.im, self.real),
+                T::one().copysign(self.im),
+            );
+        }
         let (a2, b2) = (self.real * two, self.im * two);
         let denom = a2.cos() + b2.cosh();
         Complex::new(a2.sin() / denom, b2.sinh() / denom)
@@ -395,9 +423,18 @@ impl<T: Float> Cosh for Complex<T> {
 impl<T: Float + Coefficient> Tanh for Complex<T> {
     type Output = Complex<T>;
 
-    /// `tanh = sinh / cosh`.
+    /// `tanh(a + bi) = (sinh 2a + i·sin 2b) / (cosh 2a + cos 2b)`.
     fn tanh(self) -> Complex<T> {
-        self.sinh() / self.cosh()
+        if self.real.abs() > hyperbolic_limit::<T>() {
+            return Complex::new(
+                T::one().copysign(self.real),
+                hyperbolic_tail(self.real, self.im),
+            );
+        }
+        let two = T::one() + T::one();
+        let (a2, b2) = (self.real * two, self.im * two);
+        let denom = a2.cosh() + b2.cos();
+        Complex::new(a2.sinh() / denom, b2.sin() / denom)
     }
 }
 

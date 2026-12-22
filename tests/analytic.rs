@@ -303,7 +303,8 @@ fn the_fast_exponents_are_correctly_rounded() {
     let v = Vector::new(values.clone());
 
     // Exact against the operation each one stands for.
-    let exact: [(f64, fn(f64) -> f64); 5] = [
+    type Exact = (f64, fn(f64) -> f64);
+    let exact: [Exact; 5] = [
         (0.0, |_| 1.0),
         (1.0, |x| x),
         (2.0, |x| x * x),

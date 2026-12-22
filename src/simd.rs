@@ -999,7 +999,6 @@ pub mod fft_f32 {
             }
         }
 
-        let tau = std::f32::consts::TAU;
         // Twiddle scratch for the widest stage, allocated once. Each stage uses
         // the leading `half` entries. Allocating per stage instead costs one
         // pair of allocations per stage — twenty for a 1024-point transform.
@@ -1008,21 +1007,13 @@ pub mod fft_f32 {
         let mut len = 2usize;
         while len <= n {
             let half = len / 2;
-            let angle = direction * tau / len as f32;
-            let step = (angle.cos(), angle.sin());
-
             // Precompute this stage's twiddles: tw[o] = exp(i·angle·o).
             let tw_re = &mut tw_re_buf[..half];
             let tw_im = &mut tw_im_buf[..half];
-            let (mut wr, mut wi) = (1.0f32, 0.0f32);
-            for o in 0..half {
-                tw_re[o] = wr;
-                tw_im[o] = wi;
-                let nr = wr * step.0 - wi * step.1;
-                let ni = wr * step.1 + wi * step.0;
-                wr = nr;
-                wi = ni;
-            }
+            crate::tensors::fft::stage_twiddles(len, f64::from(direction), |o, re, im| {
+                tw_re[o] = re as f32;
+                tw_im[o] = im as f32;
+            });
 
             let mut start = 0;
             while start < n {

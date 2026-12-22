@@ -99,7 +99,7 @@ pub mod tape;
 mod chain;
 mod cross;
 mod csr;
-mod fft;
+pub(crate) mod fft;
 mod hermitian;
 mod host_inplace;
 pub(crate) mod layout;
@@ -164,4 +164,8 @@ pub use view::TensorView;
 /// Minimum scalar multiply-accumulates before a Host matrix product leaves the
 /// generic loop. Accelerate and the architecture-specific SIMD kernels share
 /// this gate so adding the macOS fast path does not change dispatch semantics.
+#[cfg(any(
+    target_os = "macos",
+    all(feature = "simd", any(target_arch = "aarch64", target_arch = "x86_64"))
+))]
 const HOST_MATMUL_DISPATCH_OPS: usize = 512;

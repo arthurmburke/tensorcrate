@@ -332,6 +332,19 @@ fn read_header<Rd: Read, T: Storable>(reader: &mut Rd, kind: u8) -> Result<(usiz
     read_extents(reader)
 }
 
+/// Reads `count` elements.
+///
+/// `count` comes from the file, so it only bounds the first allocation: a
+/// corrupt header fails with a short read instead of exhausting memory.
+fn read_elements<Rd: Read, T: Storable>(reader: &mut Rd, count: usize) -> Result<Vec<T>, Error> {
+    const MAX_PREALLOCATED: usize = 1 << 20;
+    let mut data = Vec::with_capacity(count.min(MAX_PREALLOCATED));
+    for _ in 0..count {
+        data.push(T::read_value(reader)?);
+    }
+    Ok(data)
+}
+
 fn too_large(extent: u64) -> Error {
     Error::format(format!(
         "stored extent {extent} does not fit in this platform's usize"
@@ -367,11 +380,7 @@ impl<T: Storable> Vector<T, Host> {
     /// the bytes are a matrix rather than a vector.
     pub fn read_from<Rd: Read>(mut reader: Rd) -> Result<Self, Error> {
         let (len, _) = read_header::<Rd, T>(&mut reader, KIND_VECTOR)?;
-        let mut data = Vec::with_capacity(len);
-        for _ in 0..len {
-            data.push(T::read_value(&mut reader)?);
-        }
-        Ok(Vector::new(data))
+        Ok(Vector::new(read_elements(&mut reader, len)?))
     }
 
     /// Writes this vector to a file, replacing it if it exists.
@@ -408,10 +417,7 @@ impl<T: Storable> Matrix<T, Host> {
     /// the bytes are a vector rather than a matrix.
     pub fn read_from<Rd: Read>(mut reader: Rd) -> Result<Self, Error> {
         let (rows, cols) = read_header::<Rd, T>(&mut reader, KIND_MATRIX)?;
-        let mut data = Vec::with_capacity(rows * cols);
-        for _ in 0..rows * cols {
-            data.push(T::read_value(&mut reader)?);
-        }
+        let data = read_elements(&mut reader, rows * cols)?;
         Ok(Matrix::from_flat(rows, cols, data))
     }
 
@@ -480,10 +486,7 @@ impl<T: Storable> Tensor<T, Host> {
                     "stored tensor of shape {shape:?} overflows this platform's address space"
                 ))
             })?;
-        let mut data = Vec::with_capacity(count.min(1 << 20));
-        for _ in 0..count {
-            data.push(T::read_value(&mut reader)?);
-        }
+        let data = read_elements(&mut reader, count)?;
         Ok(Tensor::from_vec(&shape, data))
     }
 

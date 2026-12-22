@@ -341,9 +341,7 @@ where
     where
         T: Clone,
     {
-        let entries = self
-            .iter()
-            .map(|((row, col), value)| (col, row, value.clone()));
+        let entries = self.iter().map(|((row, col), value)| (col, row, *value));
         Self::from_triplets(self.ncols, self.nrows, entries)
     }
 

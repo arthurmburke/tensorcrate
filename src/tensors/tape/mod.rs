@@ -678,6 +678,7 @@ impl<'t, B: Kernels<E>, E: Real> ScalarVar<'t, B, E> {
     }
 
     fn select(&self, other: &Self, largest: bool) -> Self {
+        self.assert_same_tape(other);
         let op = if largest { Compare::Max } else { Compare::Min };
         let (left, right) = (self.node.clone(), other.node.clone());
         self.record_lazy(
@@ -818,6 +819,7 @@ impl<'t, B: Kernels<E>, E: Real> VectorVar<'t, B, E> {
     }
 
     fn select(&self, other: &Self, largest: bool) -> Self {
+        self.assert_same_tape(other);
         let op = if largest { Compare::Max } else { Compare::Min };
         let value = B::vector_compare(self.value(), other.value(), op);
         let (left, right) = (self.node.clone(), other.node.clone());
@@ -1075,6 +1077,7 @@ impl<'t, B: Kernels<E>, E: Real> MatrixVar<'t, B, E> {
     }
 
     fn select(&self, other: &Self, largest: bool) -> Self {
+        self.assert_same_tape(other);
         let op = if largest { Compare::Max } else { Compare::Min };
         let value = B::matrix_compare(self.value(), other.value(), op);
         let (left, right) = (self.node.clone(), other.node.clone());

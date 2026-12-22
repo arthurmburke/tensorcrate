@@ -30,7 +30,7 @@
 //! types are real-only.
 //!
 //! Chains of elementwise tensor operations are fused into single kernels while
-//! the block expands — see [`fusion`] — and each kernel is optimized by the
+//! the block expands — see `fusion` — and each kernel is optimized by the
 //! shared `tensorcrate-fusion` crate. A leading `fuse = false;` turns fusion off
 //! for the block; `reassociate = false;` keeps it but forbids regrouping
 //! associative chains, so results match the unfused block bit for bit.

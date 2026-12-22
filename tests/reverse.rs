@@ -8,9 +8,9 @@
 
 use tensorcrate::numbers::Dual;
 use tensorcrate::tensors::dual::{DualMatrix, DualVector, gradient, gradient_wrt_matrix};
-use tensorcrate::tensors::{
-    Analytic, BinaryOp, Host, Kernels, Matrix, MatrixVar, ScalarVar, Tape, Vector, VectorVar,
-};
+use tensorcrate::tensors::{Analytic, BinaryOp, Host, Matrix, ScalarVar, Tape, Vector, VectorVar};
+#[cfg(all(feature = "metal", target_os = "macos"))]
+use tensorcrate::tensors::{Kernels, MatrixVar};
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
 use tensorcrate::tensors::Metal;

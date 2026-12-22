@@ -2,7 +2,9 @@
 
 use tensorcrate::errors::Error;
 use tensorcrate::numbers::{Complex, Dual};
-use tensorcrate::tensors::{BinaryOp, Matrix, Vector, chained_matmul_cost};
+#[cfg(all(feature = "metal", target_os = "macos"))]
+use tensorcrate::tensors::BinaryOp;
+use tensorcrate::tensors::{Matrix, Vector, chained_matmul_cost};
 
 fn close(a: f64, b: f64) -> bool {
     (a - b).abs() < 1e-9

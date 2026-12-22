@@ -1461,22 +1461,15 @@ pub mod fft_f32 {
         let mut len = 2usize;
         while len <= n {
             let half = len / 2;
-            let angle = direction * std::f32::consts::TAU / len as f32;
-            let step = (angle.cos(), angle.sin());
             let twiddles = &mut twiddle_buf[..2 * half];
-            let (mut real, mut imaginary) = (1.0f32, 0.0f32);
-            for offset in 0..half {
-                twiddles[2 * offset] = real;
-                twiddles[2 * offset + 1] = imaginary;
-                (real, imaginary) = (
-                    real * step.0 - imaginary * step.1,
-                    real * step.1 + imaginary * step.0,
-                );
-            }
+            crate::tensors::fft::stage_twiddles(len, f64::from(direction), |offset, real, im| {
+                twiddles[2 * offset] = real as f32;
+                twiddles[2 * offset + 1] = im as f32;
+            });
 
             for start in (0..n).step_by(len) {
                 let mut offset = if use_avx {
-                    unsafe { butterflies_avx(buf, &twiddles, start, half) }
+                    unsafe { butterflies_avx(buf, twiddles, start, half) }
                 } else {
                     0
                 };

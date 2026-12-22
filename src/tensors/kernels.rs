@@ -594,49 +594,6 @@ impl TryFrom<u16> for Statistic {
     }
 }
 
-#[cfg(test)]
-mod operation_tests {
-    use std::mem::size_of;
-
-    use super::{Analytic, Axis, BinaryOp, Family, Statistic};
-
-    #[test]
-    fn operation_enums_have_a_stable_u16_representation() {
-        assert_eq!(size_of::<BinaryOp>(), size_of::<u16>());
-        assert_eq!(size_of::<Analytic>(), size_of::<u16>());
-        assert_eq!(size_of::<Axis>(), size_of::<u16>());
-        assert_eq!(size_of::<Family>(), size_of::<u16>());
-        assert_eq!(size_of::<Statistic>(), size_of::<u16>());
-
-        for op in [
-            BinaryOp::Add,
-            BinaryOp::Sub,
-            BinaryOp::Mul,
-            BinaryOp::Div,
-            BinaryOp::Rem,
-        ] {
-            assert_eq!(BinaryOp::try_from(u16::from(op)), Ok(op));
-        }
-        for op in Analytic::ALL {
-            assert_eq!(Analytic::try_from(u16::from(op)), Ok(op));
-        }
-        for axis in [Axis::Rows, Axis::Columns] {
-            assert_eq!(Axis::try_from(u16::from(axis)), Ok(axis));
-        }
-        for family in [Family::Normal, Family::InverseGaussian] {
-            assert_eq!(Family::try_from(u16::from(family)), Ok(family));
-        }
-        for statistic in [Statistic::Pdf, Statistic::Cdf, Statistic::Ppf] {
-            assert_eq!(Statistic::try_from(u16::from(statistic)), Ok(statistic));
-        }
-        assert_eq!(BinaryOp::try_from(u16::MAX), Err(u16::MAX));
-        assert_eq!(Analytic::try_from(u16::MAX), Err(u16::MAX));
-        assert_eq!(Axis::try_from(u16::MAX), Err(u16::MAX));
-        assert_eq!(Family::try_from(u16::MAX), Err(u16::MAX));
-        assert_eq!(Statistic::try_from(u16::MAX), Err(u16::MAX));
-    }
-}
-
 /// The order-dependent vector operations, spelled as methods, on whatever
 /// backend the vector is on.
 ///
@@ -2475,5 +2432,48 @@ mod gpu {
     /// of `T`, which `f32` holds exactly.
     fn widen_pair<T: Real>((first, second): (T, T)) -> (f32, f32) {
         (first.into_f64() as f32, second.into_f64() as f32)
+    }
+}
+
+#[cfg(test)]
+mod operation_tests {
+    use std::mem::size_of;
+
+    use super::{Analytic, Axis, BinaryOp, Family, Statistic};
+
+    #[test]
+    fn operation_enums_have_a_stable_u16_representation() {
+        assert_eq!(size_of::<BinaryOp>(), size_of::<u16>());
+        assert_eq!(size_of::<Analytic>(), size_of::<u16>());
+        assert_eq!(size_of::<Axis>(), size_of::<u16>());
+        assert_eq!(size_of::<Family>(), size_of::<u16>());
+        assert_eq!(size_of::<Statistic>(), size_of::<u16>());
+
+        for op in [
+            BinaryOp::Add,
+            BinaryOp::Sub,
+            BinaryOp::Mul,
+            BinaryOp::Div,
+            BinaryOp::Rem,
+        ] {
+            assert_eq!(BinaryOp::try_from(u16::from(op)), Ok(op));
+        }
+        for op in Analytic::ALL {
+            assert_eq!(Analytic::try_from(u16::from(op)), Ok(op));
+        }
+        for axis in [Axis::Rows, Axis::Columns] {
+            assert_eq!(Axis::try_from(u16::from(axis)), Ok(axis));
+        }
+        for family in [Family::Normal, Family::InverseGaussian] {
+            assert_eq!(Family::try_from(u16::from(family)), Ok(family));
+        }
+        for statistic in [Statistic::Pdf, Statistic::Cdf, Statistic::Ppf] {
+            assert_eq!(Statistic::try_from(u16::from(statistic)), Ok(statistic));
+        }
+        assert_eq!(BinaryOp::try_from(u16::MAX), Err(u16::MAX));
+        assert_eq!(Analytic::try_from(u16::MAX), Err(u16::MAX));
+        assert_eq!(Axis::try_from(u16::MAX), Err(u16::MAX));
+        assert_eq!(Family::try_from(u16::MAX), Err(u16::MAX));
+        assert_eq!(Statistic::try_from(u16::MAX), Err(u16::MAX));
     }
 }

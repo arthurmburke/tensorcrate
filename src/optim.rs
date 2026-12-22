@@ -896,7 +896,7 @@ impl<P: Parameter> AdaGrad<P> {
         let squared = b.mul(g, g);
         let previous = b.update(decl);
         let total = b.add(previous, squared);
-        let epsilon = <P::Elem as Real>::from_f64(1e-8);
+        let epsilon = default_epsilon::<P::Elem>();
         let p = descend(&mut b, p, g, total, epsilon, rate);
         b.set(0, p);
         b.set(1, total);
@@ -951,7 +951,7 @@ impl<P: Parameter> RmsProp<P> {
         let p = b.update(decl.clone());
         let squared = b.mul(g, g);
         let decay = <P::Elem as Real>::from_f64(0.9);
-        let epsilon = <P::Elem as Real>::from_f64(1e-8);
+        let epsilon = default_epsilon::<P::Elem>();
         let squared = b.scale(squared, <P::Elem as num_traits::One>::one() - decay);
         let previous = b.update(decl);
         let decayed = b.scale(previous, decay);
@@ -1012,6 +1012,29 @@ pub struct Adam<P: Parameter> {
     resume: Step<P::Elem>,
 }
 
+/// `1e-8`, or the machine epsilon where that rounds to zero, as it does in
+/// `f16`. Without a positive `ε`, a zero gradient divides zero by zero.
+fn default_epsilon<T: Real>() -> T {
+    let epsilon = T::from_f64(1e-8);
+    if epsilon > T::zero() {
+        epsilon
+    } else {
+        T::epsilon()
+    }
+}
+
+/// `0.999`, or the largest value below one where that rounds to one, as it
+/// does in `bf16`. A decay of one never admits a gradient, and its bias
+/// correction divides by zero.
+fn default_second_decay<T: Real>() -> T {
+    let decay = T::from_f64(0.999);
+    if decay < T::one() {
+        decay
+    } else {
+        T::one() - T::epsilon() / T::from_f64(2.0)
+    }
+}
+
 /// The uniforms of Adam's programs, by index.
 mod adam {
     pub const RATE: usize = 0;
@@ -1026,12 +1049,16 @@ mod adam {
 
 impl<P: Parameter> Adam<P> {
     /// The usual coefficients: `β₁ = 0.9`, `β₂ = 0.999`, `ε = 1e-8`.
+    ///
+    /// Where the element type cannot hold one, the nearest usable value stands
+    /// in: `ε` is the machine epsilon in `f16`, and `β₂` is the largest value
+    /// below one in `bf16`.
     pub fn new(rate: P::Elem) -> Self {
         Adam {
             rate,
             first_decay: <P::Elem as Real>::from_f64(0.9),
-            second_decay: <P::Elem as Real>::from_f64(0.999),
-            epsilon: <P::Elem as Real>::from_f64(1e-8),
+            second_decay: default_second_decay(),
+            epsilon: default_epsilon(),
             first: None,
             second: None,
             steps: 0,

@@ -46,6 +46,7 @@ fn assert_bits_eq(actual: &[f32], expected: &[f32], what: &str) {
     }
 }
 
+#[cfg(all(feature = "metal", target_os = "macos"))]
 fn assert_close(actual: &[f32], expected: &[f32], tolerance: f32, what: &str) {
     assert_eq!(actual.len(), expected.len(), "{what}: lengths differ");
     for (i, (&a, &e)) in actual.iter().zip(expected).enumerate() {

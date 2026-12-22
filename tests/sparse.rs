@@ -65,7 +65,7 @@ fn analytic_operations_cover_every_sparse_entry() {
 
     assert_eq!(sparse.sin(), sparse.analytic(Analytic::Sin));
     assert_eq!(sparse.exp(), sparse.analytic(Analytic::Exp));
-    assert_eq!((&sparse).sin(), sparse.analytic(Analytic::Sin));
+    assert_eq!(sparse.sin(), sparse.analytic(Analytic::Sin));
 }
 
 #[test]
@@ -96,14 +96,14 @@ fn sparse_power_operations_preserve_coordinates() {
 fn sparse_analytic_scalar_traits_keep_the_output_sparse() {
     let sparse = SparseMatrix::from_triplets(2, 2, [(0, 0, 1i32), (1, 1, 2)]);
 
-    let exponential: SparseMatrix<f64> = (&sparse).exp();
+    let exponential: SparseMatrix<f64> = sparse.exp();
     assert_eq!(exponential.shape(), sparse.shape());
     assert_eq!(exponential.nnz(), sparse.nnz());
     assert_eq!(exponential[(0, 0)], 1.0f64.exp());
 
-    let sine: SparseMatrix<f64> = (&sparse).sin();
+    let sine: SparseMatrix<f64> = sparse.sin();
     assert_eq!(sine[(1, 1)], (2.0f64).sin());
-    let inverse_cosine: SparseMatrix<f64> = (&sparse).arccos();
+    let inverse_cosine: SparseMatrix<f64> = sparse.arccos();
     assert_eq!(inverse_cosine[(0, 0)], (1.0f64).acos());
 
     let _: fn(&SparseMatrix<f64>) -> SparseMatrix<f64> = |matrix| matrix.sin();

@@ -8,7 +8,9 @@
 //! padding all run.
 
 use tensorcrate::projections::{project_onto_ball, project_onto_box, project_onto_capped_simplex};
-use tensorcrate::tensors::{Compare, Host, Kernels, Ordered, Reduce, SortOrder, Vector};
+#[cfg(all(feature = "metal", target_os = "macos"))]
+use tensorcrate::tensors::Compare;
+use tensorcrate::tensors::{Host, Kernels, Ordered, Reduce, SortOrder, Vector};
 
 /// A deterministic spread of signs and magnitudes.
 fn values(len: usize) -> Vec<f32> {
