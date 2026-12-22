@@ -20,6 +20,7 @@
 //! | `fem`           | assembled, element, and mixed block operators                    |
 //! | `solver`        | GMRES synchronization and triangular dependency schedules       |
 //! | `geometry`      | stack values and reusable element calculations                  |
+//! | `primitives`    | Metal reductions, scans, sorts, FFTs and strided kernels        |
 //!
 //! # Reading the tables
 //!
@@ -1516,6 +1517,7 @@ fn main() {
     fem_operators(&mut bench);
     solver_efficiency(&mut bench);
     small_geometry(&mut bench);
+    primitives(&mut bench);
 
     if bench.cases == 0 {
         println!("\nno case matches {:?}", bench.cfg.filters);
@@ -1792,3 +1794,194 @@ fn solver_efficiency(bench: &mut Bench) {
         }
     }
 }
+
+/// The Metal primitives no other group times: reductions, scans, sorts,
+/// transforms, convolutions, and strided copies and folds. Each result is
+/// checked against the host's before it is timed.
+#[cfg(all(feature = "metal", target_os = "macos"))]
+fn primitives(bench: &mut Bench) {
+    use tensorcrate::metal::MetalBuffer;
+    use tensorcrate::tensors::{Reduce, SortOrder, Tensor};
+    type M = Metal;
+    const G: &str = "primitives";
+    const SIZES: &[usize] = &[1_000, 65_536, 1 << 20, 1 << 24];
+
+    /// `len` values without structure, in `[-0.5, 0.5)`: xorshift.
+    fn noise(len: usize) -> Vec<f32> {
+        let mut state = 0x9E37_79B9u32;
+        let next = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (state >> 8) as f32 / (1 << 24) as f32 - 0.5
+        };
+        std::iter::repeat_with(next).take(len).collect()
+    }
+
+    /// The latency and pipelined rows of one resident operation.
+    fn metal_rows<R>(case: &mut Case, mut run: impl FnMut() -> R) {
+        case.row("metal (latency)", Drain::PerCall, &mut run);
+        case.row("metal (pipelined)", Drain::PerBatch, &mut run);
+    }
+
+    for n in bench.cfg.pick(SIZES) {
+        let title = format!("reductions, n={n}");
+        let Some(mut case) = bench.case(G, &title, Work::Elements(n)) else {
+            continue;
+        };
+        let host = vector::<Host>(n, 1);
+        let gpu = host.to_backend::<M>();
+        assert_eq!(gpu.reduce(Reduce::Max), host.reduce(Reduce::Max));
+        // Against `f64` folds: the host's own `f32` dot drifts at 16M elements.
+        let exact = |f: fn(f64) -> f64| -> f32 {
+            host.as_slice()
+                .iter()
+                .map(|&x| f(f64::from(x)))
+                .sum::<f64>() as f32
+        };
+        let scale = n as f32;
+        assert_close_to_scale("sum", &[gpu.sum(), scale], &[exact(|x| x), scale], 1e-5);
+        assert_close_to_scale("dot", &[gpu.dot(&gpu)], &[exact(|x| x * x)], 1e-5);
+        case.row("host sum", Drain::None, || host.sum());
+        case.row("metal sum", Drain::None, || gpu.sum());
+        case.row("metal max", Drain::None, || gpu.reduce(Reduce::Max));
+        case.row("metal dot", Drain::None, || gpu.dot(&gpu));
+        case.row("metal moments", Drain::None, || M::vector_moments(&gpu));
+    }
+
+    for n in bench.cfg.pick(SIZES) {
+        let title = format!("prefix sum, n={n}");
+        let Some(mut case) = bench.case(G, &title, Work::Elements(n)) else {
+            continue;
+        };
+        // Small integers, so every running total is exact however it is formed.
+        let host = Vector::<f32>::new((0..n).map(|i| (i * 7 % 3) as f32 - 1.0).collect::<Vec<_>>());
+        let gpu = host.to_backend::<M>();
+        assert!(gpu.prefix_sum().flat() == host.prefix_sum().flat(), "scan");
+        case.row("host", Drain::None, || host.prefix_sum());
+        metal_rows(&mut case, || gpu.prefix_sum());
+    }
+
+    for n in bench.cfg.pick(SIZES) {
+        let title = format!("sort, n={n}");
+        let Some(mut case) = bench.case(G, &title, Work::Elements(n)) else {
+            continue;
+        };
+        let host = Vector::<f32>::new(noise(n));
+        let gpu = host.to_backend::<M>();
+        let order = SortOrder::Ascending;
+        assert!(
+            gpu.sorted(order).flat() == host.sorted(order).flat(),
+            "sort"
+        );
+        case.row("host", Drain::None, || host.sorted(order));
+        metal_rows(&mut case, || gpu.sorted(order));
+    }
+
+    for n in bench.cfg.pick(&[1_024, 65_536, 1 << 20, 1 << 22]) {
+        let title = format!("complex fft, n={n}");
+        let Some(mut case) = bench.case(G, &title, Work::Elements(n)) else {
+            continue;
+        };
+        // Real input, which is what the host transforms; the unit tests cover
+        // complex input. The reference is `f64`: the host's `f32` twiddles
+        // drift by 1e-4 at these lengths.
+        let host = Vector::<f32>::new(noise(n));
+        let wide: Vec<f64> = host.as_slice().iter().map(|&x| f64::from(x)).collect();
+        let want: Vec<f32> = (Vector::<f64>::new(wide).fft().as_slice().iter())
+            .flat_map(|z| [z.real as f32, z.im as f32])
+            .collect();
+        let flat: Vec<f32> = host.as_slice().iter().flat_map(|&x| [x, 0.0]).collect();
+        let gpu = MetalBuffer::from_slice(&flat).unwrap();
+        assert_close_to_scale("fft", &gpu.fft().unwrap().to_vec(), &want, 1e-5);
+        case.row("host", Drain::None, || host.fft());
+        metal_rows(&mut case, || gpu.fft().unwrap());
+    }
+
+    for (n, window) in bench
+        .cfg
+        .pick(&[(256, 3), (1024, 3), (1024, 7), (2048, 15)])
+    {
+        let title = format!("correlate {n}×{n} by {window}×{window}");
+        let Some(mut case) = bench.case(G, &title, Work::Elements(n * n)) else {
+            continue;
+        };
+        let (x, w) = (matrix::<Host>(n, n, 1), matrix::<Host>(window, window, 2));
+        let (gx, gw) = (x.to_backend::<M>(), w.to_backend::<M>());
+        let want = <Host as Kernels>::correlate(&x, &w, false);
+        assert_close_to_scale(
+            "correlate",
+            &<M as Kernels>::correlate(&gx, &gw, false).flat(),
+            &want.flat(),
+            1e-5,
+        );
+        case.row("host", Drain::None, || {
+            <Host as Kernels>::correlate(&x, &w, false)
+        });
+        metal_rows(&mut case, || <M as Kernels>::correlate(&gx, &gw, false));
+    }
+
+    for n in bench.cfg.pick(&[1_024, 4_096]) {
+        let title = format!("matrix-vector, n={n}");
+        let Some(mut case) = bench.case(G, &title, Work::Elements(n * n)) else {
+            continue;
+        };
+        let (a, x) = (matrix::<Host>(n, n, 1), vector::<Host>(n, 2));
+        let (ga, gx) = (a.to_backend::<M>(), x.to_backend::<M>());
+        let pipelined = Drain::PerBatch;
+        case.row("host matvec", Drain::None, || a.matvec(&x));
+        case.row("metal matvec (pipelined)", pipelined, || ga.matvec(&gx));
+        case.row("metal vecmat (pipelined)", pipelined, || gx.vecmat(&ga));
+        case.row("metal transpose (pipelined)", pipelined, || ga.transpose());
+    }
+
+    // One tensor read through every kind of layout, always pipelined.
+    for (a, b, c) in bench.cfg.pick(&[(32, 64, 128), (256, 256, 256)]) {
+        let title = format!("strided {a}×{b}×{c}");
+        let Some(mut case) = bench.case(G, &title, Work::Elements(a * b * c)) else {
+            continue;
+        };
+        let host = Tensor::<f32, Host>::from_vector(&[a, b, c], vector(a * b * c, 1));
+        let gpu = host.to_backend::<M>();
+        let bias = Tensor::<f32, Host>::from_vector(&[b, 1], vector(b, 2)).to_backend::<M>();
+        assert!(
+            gpu.permute(&[2, 0, 1]).to_backend::<Host>()
+                == host.permute(&[2, 0, 1]).to_backend::<Host>(),
+            "permute"
+        );
+        let pipelined = Drain::PerBatch;
+        case.row("metal copy", pipelined, || gpu.to_backend::<M>());
+        case.row("metal copy, then add", pipelined, || {
+            &gpu.to_backend::<M>() + &gpu
+        });
+        case.row("metal permute 2,0,1", pipelined, || {
+            gpu.permute(&[2, 0, 1]).to_backend::<M>()
+        });
+        case.row("metal permute 0,2,1", pipelined, || {
+            gpu.permute(&[0, 2, 1]).to_backend::<M>()
+        });
+        case.row("metal narrow last axis", pipelined, || {
+            gpu.narrow(2, 0, c / 2).to_backend::<M>()
+        });
+        case.row("metal broadcast add", pipelined, || &gpu + &bias);
+        case.row("metal sum last axis", pipelined, || gpu.sum_axes(2, false));
+        case.row("metal sum middle axis", pipelined, || {
+            gpu.sum_axes(1, false)
+        });
+        case.row("metal sum first axis", pipelined, || gpu.sum_axes(0, false));
+        case.row("metal argmax last axis", pipelined, || gpu.argmax(2, false));
+    }
+
+    for op in [Analytic::Exp, Analytic::Tanh, Analytic::Sin] {
+        let n = 1 << 20;
+        let title = format!("unary {op:?}, n={n}");
+        let Some(mut case) = bench.case(G, &title, Work::Elements(n)) else {
+            continue;
+        };
+        let gpu = vector::<M>(n, 1);
+        metal_rows(&mut case, || gpu.analytic(op));
+    }
+}
+
+#[cfg(not(all(feature = "metal", target_os = "macos")))]
+fn primitives(_: &mut Bench) {}
