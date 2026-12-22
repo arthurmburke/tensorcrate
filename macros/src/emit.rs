@@ -366,42 +366,19 @@ fn call(
             })
         }
         Builtin::Pow => {
-            let (base, exponent) = (&args[0], &args[1]);
-            if !target.is_tensor() {
-                let base = lower(base, target, env, backend)?;
-                let exponent = lower(exponent, target, env, backend)?;
-                return Ok(quote!(::tensorcrate::numbers::Power::power(#base, #exponent)));
-            }
             // Every order goes through `Power`, which the tensor references
             // implement alongside the numbers. Each has a resident kernel, so a
             // `backend = Metal` block stays on the GPU.
-            let element = target.element();
-            Ok(match (base.ty.is_tensor(), exponent.ty.is_tensor()) {
-                (true, true) => {
-                    let base = lower(base, target, env, backend)?;
-                    let exponent = lower(exponent, target, env, backend)?;
-                    quote!(::tensorcrate::numbers::Power::power(
-                        &(#base),
-                        &(#exponent)
-                    ))
+            let operand = |arg: &Expr<Ty>| -> syn::Result<TokenStream> {
+                if arg.ty.is_tensor() {
+                    let value = lower(arg, target, env, backend)?;
+                    Ok(quote!(&(#value)))
+                } else {
+                    lower(arg, target.element(), env, backend)
                 }
-                (true, false) => {
-                    let base = lower(base, target, env, backend)?;
-                    let exponent = lower(exponent, element, env, backend)?;
-                    quote!(::tensorcrate::numbers::Power::power(
-                        &(#base),
-                        #exponent
-                    ))
-                }
-                _ => {
-                    let base = lower(base, element, env, backend)?;
-                    let exponent = lower(exponent, target, env, backend)?;
-                    quote!(::tensorcrate::numbers::Power::power(
-                        #base,
-                        &(#exponent)
-                    ))
-                }
-            })
+            };
+            let (base, exponent) = (operand(&args[0])?, operand(&args[1])?);
+            Ok(quote!(::tensorcrate::numbers::Power::power(#base, #exponent)))
         }
         Builtin::Dot => {
             let (a, b) = (tensor_arg(0)?, tensor_arg(1)?);

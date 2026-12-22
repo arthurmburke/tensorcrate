@@ -7,7 +7,7 @@ use super::program::{
     DType, MAX_INPUTS, MAX_LOADS, Program, ProgramError, Remap, RowStatistic, dtype_of,
 };
 use crate::numbers::Real;
-use crate::tensors::layout::{Dims, MAX_RANK};
+use crate::tensors::layout::{Dims, MAX_RANK, broadcast_shape};
 use crate::tensors::{Analytic, BinaryOp, Compare};
 
 /// A scalar value inside a [`Builder`].
@@ -481,7 +481,7 @@ impl<T: Real> Builder<T> {
     #[track_caller]
     pub(super) fn join(&self, a: Var, b: Var) -> Meta {
         let (x, y) = (self.meta[a.id()], self.meta[b.id()]);
-        let dims = crate::tensors::layout::broadcast_shape(&x.dims, &y.dims).unwrap_or_else(|| {
+        let dims = broadcast_shape(&x.dims, &y.dims).unwrap_or_else(|| {
             panic!(
                 "fused builder: shapes {:?} and {:?} do not broadcast together",
                 x.dims, y.dims
@@ -728,8 +728,7 @@ impl<T: Real> Builder<T> {
     #[track_caller]
     pub fn broadcast_to(&mut self, x: Var, shape: &[usize]) -> Var {
         let dims = self.meta[x.id()].dims;
-        let fits = crate::tensors::layout::broadcast_shape(&dims, shape)
-            .is_some_and(|common| common.as_slice() == shape);
+        let fits = broadcast_shape(&dims, shape).is_some_and(|common| common.as_slice() == shape);
         assert!(
             fits,
             "fused builder: a {dims:?} value does not broadcast to {shape:?}"
@@ -840,142 +839,34 @@ impl<T: Real> Builder<T> {
         model: &CostModel,
         algebra: Algebra,
     ) -> Result<Program<T>, ProgramError> {
-        // The given inputs, then the statistics, then the in-place tensors.
-        let given = self.inputs.len();
-        let fresh_inputs = given + self.derived.len();
-        let slot_of = |slot: u8| -> u8 {
-            let slot = usize::from(slot);
-            if slot >= 2 * MAX_INPUTS {
-                (given + slot - 2 * MAX_INPUTS) as u8
-            } else if slot >= MAX_INPUTS {
-                (fresh_inputs + slot - MAX_INPUTS) as u8
-            } else {
-                slot as u8
-            }
-        };
-
-        // Stores, in-place tensors first.
-        let mut stores: Vec<(Var, u8)> = Vec::new();
-        for (index, &(_, _, value)) in self.updates.iter().enumerate() {
-            let Some(value) = value else {
-                return Err(ProgramError::OutputNotStoredOnce {
-                    output: index as u8,
-                });
-            };
-            stores.push((value, index as u8));
-        }
-        for (index, &(_, value)) in self.outputs.iter().enumerate() {
-            stores.push((value, (self.updates.len() + index) as u8));
-        }
-
-        // The space: the shape every stored value and in-place tensor
-        // broadcasts to.
-        let mut space = Dims::default();
-        for (index, &(_, dims, _)) in self.updates.iter().enumerate() {
-            space = crate::tensors::layout::broadcast_shape(&space, &dims).ok_or(
-                ProgramError::ShapeMismatch {
-                    slot: fresh_inputs + index,
-                },
-            )?;
-        }
-        for &(value, output) in &stores {
-            space = crate::tensors::layout::broadcast_shape(&space, &self.meta[value.id()].dims)
-                .ok_or(ProgramError::OutputShape { output })?;
-        }
-
+        let stores = self.stores()?;
+        let space = self.store_space(&stores)?;
         // Every stored value as a value of the space, so that each load reads
         // its input through a remap from the space's axes.
         let roots: Vec<(usize, u8)> = stores
             .iter()
             .map(|&(value, output)| {
-                let rank = self.meta[value.id()].dims.len();
-                let shift = space.len() - rank;
+                let shift = space.len() - self.meta[value.id()].dims.len();
                 let axes: Vec<Option<usize>> =
                     (0..space.len()).map(|k| k.checked_sub(shift)).collect();
                 (self.reindex(value.id(), Remap::new(&axes), space), output)
             })
             .collect();
+        let reached = self.elementwise_nodes(&roots)?;
 
-        // The nodes the stores read, in order: operands come before the nodes
-        // that read them.
-        let mut reached = vec![false; self.nodes.len()];
-        let mut pending: Vec<usize> = roots.iter().map(|&(id, _)| id).collect();
-        while let Some(id) = pending.pop() {
-            if std::mem::replace(&mut reached[id], true) {
-                continue;
-            }
-            match self.nodes[id] {
-                Node::Binary(_, a, b) | Node::Cmp(_, a, b) => pending.extend([a, b]),
-                Node::Unary(_, a) => pending.push(a),
-                Node::Load(..) | Node::Const(_) | Node::Uniform(_) => {}
-                Node::MatMul(..) | Node::Dot(..) | Node::View(..) => {
-                    return Err(ProgramError::NotElementwise);
-                }
-            }
-        }
-
-        let mut dtypes: Vec<DType> = self.inputs.iter().map(|&(dtype, _)| dtype).collect();
-        let mut dims: Vec<Dims> = self.inputs.iter().map(|&(_, dims)| dims).collect();
-        for _ in &self.derived {
-            dtypes.push(dtype_of::<T>());
-            dims.push(space.with(space.len().saturating_sub(1), 1));
-        }
-        for &(dtype, shape, _) in &self.updates {
-            dtypes.push(dtype);
-            dims.push(shape);
-        }
-        let mut outputs: Vec<DType> = self.updates.iter().map(|&(dtype, ..)| dtype).collect();
-        outputs.extend(self.outputs.iter().map(|&(dtype, _)| dtype));
+        let (dtypes, dims) = self.operands(&space);
         if dtypes.len() > MAX_INPUTS {
             return Err(ProgramError::TooManyInputs(dtypes.len()));
         }
+        let mut outputs: Vec<DType> = self.updates.iter().map(|&(dtype, ..)| dtype).collect();
+        outputs.extend(self.outputs.iter().map(|&(dtype, _)| dtype));
 
-        // Uniforms are the first named constants, each its own name whatever
-        // its value; the ordinary constants are named after them. Each distinct
-        // slot and remap is a load of its own, which the optimizer sees as a
-        // remap code.
-        let uniforms = self.uniforms.len();
-        let mut constants: Vec<T> = self.uniforms.clone();
-        let mut loads: Vec<(u8, Remap)> = Vec::new();
-        let mut position = vec![usize::MAX; self.nodes.len()];
-        let mut nodes = Vec::new();
-        for id in (0..self.nodes.len()).filter(|&id| reached[id]) {
-            let at = |operand: usize| position[operand];
-            let node = match self.nodes[id] {
-                Node::Load(slot, remap) => {
-                    let load = (slot_of(slot), remap);
-                    let code = match loads.iter().position(|&known| known == load) {
-                        Some(code) => code,
-                        None => {
-                            loads.push(load);
-                            loads.len() - 1
-                        }
-                    };
-                    let code = u8::try_from(code).map_err(|_| ProgramError::TooManyLoads(code))?;
-                    optimizer::Node::Load {
-                        slot: load.0,
-                        remap: code,
-                    }
-                }
-                Node::Const(value) => {
-                    optimizer::Node::Const(placeholder(value, &mut constants, uniforms))
-                }
-                Node::Uniform(index) => {
-                    optimizer::Node::Const(optimizer::Scalar::Named(index as u32))
-                }
-                Node::Binary(op, a, b) => optimizer::Node::Binary(bin(op), at(a), at(b)),
-                Node::Unary(op, a) => optimizer::Node::Unary(optimizer::Function(op as u16), at(a)),
-                Node::Cmp(op, a, b) => optimizer::Node::Cmp(cmp(op), at(a), at(b)),
-                Node::MatMul(..) | Node::Dot(..) | Node::View(..) => {
-                    unreachable!("refused above")
-                }
-            };
-            position[id] = nodes.len();
-            nodes.push(node);
-        }
-        if loads.len() > MAX_LOADS {
-            return Err(ProgramError::TooManyLoads(loads.len()));
-        }
+        let Lowered {
+            nodes,
+            position,
+            loads,
+            constants,
+        } = self.lower_nodes(&reached)?;
         let graph = optimizer::Graph {
             nodes,
             stores: roots
@@ -1001,6 +892,7 @@ impl<T: Real> Builder<T> {
         let program = Program::new(&space, code, decls, outputs, self.updates.len())?;
         let mut program = program.with_statistics(self.derived)?;
         // The constants that depend on a uniform, to compute again when one is set.
+        let uniforms = self.uniforms.len();
         program.bound = optimized
             .iter()
             .enumerate()
@@ -1014,5 +906,144 @@ impl<T: Real> Builder<T> {
         program.named = constants;
         program.uniforms = uniforms;
         Ok(program)
+    }
+
+    /// Each stored value and the output it goes to, in-place tensors first.
+    fn stores(&self) -> Result<Vec<(Var, u8)>, ProgramError> {
+        let mut stores = Vec::new();
+        for (index, &(_, _, value)) in self.updates.iter().enumerate() {
+            let output = index as u8;
+            let value = value.ok_or(ProgramError::OutputNotStoredOnce { output })?;
+            stores.push((value, output));
+        }
+        for (index, &(_, value)) in self.outputs.iter().enumerate() {
+            stores.push((value, (self.updates.len() + index) as u8));
+        }
+        Ok(stores)
+    }
+
+    /// The shape every stored value and in-place tensor broadcasts to.
+    fn store_space(&self, stores: &[(Var, u8)]) -> Result<Dims, ProgramError> {
+        let mut space = Dims::default();
+        for (index, &(_, dims, _)) in self.updates.iter().enumerate() {
+            let slot = self.fresh_inputs() + index;
+            space = broadcast_shape(&space, &dims).ok_or(ProgramError::ShapeMismatch { slot })?;
+        }
+        for &(value, output) in stores {
+            space = broadcast_shape(&space, &self.meta[value.id()].dims)
+                .ok_or(ProgramError::OutputShape { output })?;
+        }
+        Ok(space)
+    }
+
+    /// How many inputs the program reads besides its in-place tensors.
+    fn fresh_inputs(&self) -> usize {
+        self.inputs.len() + self.derived.len()
+    }
+
+    /// The program's slot for a builder's: the given inputs, then the
+    /// statistics, then the in-place tensors.
+    fn program_slot(&self, slot: u8) -> u8 {
+        let slot = usize::from(slot);
+        let packed = if slot >= 2 * MAX_INPUTS {
+            self.inputs.len() + slot - 2 * MAX_INPUTS
+        } else if slot >= MAX_INPUTS {
+            self.fresh_inputs() + slot - MAX_INPUTS
+        } else {
+            slot
+        };
+        packed as u8
+    }
+
+    /// The storage type and shape of the operand in each program slot.
+    fn operands(&self, space: &Dims) -> (Vec<DType>, Vec<Dims>) {
+        let statistic = space.with(space.len().saturating_sub(1), 1);
+        let given = self.inputs.iter().copied();
+        let derived = self.derived.iter().map(|_| (dtype_of::<T>(), statistic));
+        let updates = self.updates.iter().map(|&(dtype, dims, _)| (dtype, dims));
+        given.chain(derived).chain(updates).unzip()
+    }
+
+    /// Whether `roots` read each node. Fails if they read one that no
+    /// elementwise program can compute.
+    fn elementwise_nodes(&self, roots: &[(usize, u8)]) -> Result<Vec<bool>, ProgramError> {
+        let mut reached = vec![false; self.nodes.len()];
+        let mut pending: Vec<usize> = roots.iter().map(|&(id, _)| id).collect();
+        while let Some(id) = pending.pop() {
+            if std::mem::replace(&mut reached[id], true) {
+                continue;
+            }
+            match self.nodes[id] {
+                Node::Binary(_, a, b) | Node::Cmp(_, a, b) => pending.extend([a, b]),
+                Node::Unary(_, a) => pending.push(a),
+                Node::Load(..) | Node::Const(_) | Node::Uniform(_) => {}
+                Node::MatMul(..) | Node::Dot(..) | Node::View(..) => {
+                    return Err(ProgramError::NotElementwise);
+                }
+            }
+        }
+        Ok(reached)
+    }
+
+    /// The nodes `reached` marks, as the optimizer's. Operands come before the
+    /// nodes that read them.
+    fn lower_nodes(&self, reached: &[bool]) -> Result<Lowered<T>, ProgramError> {
+        let uniforms = self.uniforms.len();
+        let mut lowered = Lowered {
+            nodes: Vec::new(),
+            position: vec![usize::MAX; self.nodes.len()],
+            loads: Vec::new(),
+            constants: self.uniforms.clone(),
+        };
+        for id in (0..self.nodes.len()).filter(|&id| reached[id]) {
+            let at = |operand: usize| lowered.position[operand];
+            let node = match self.nodes[id] {
+                Node::Load(slot, remap) => lowered.load(self.program_slot(slot), remap)?,
+                Node::Const(value) => {
+                    optimizer::Node::Const(placeholder(value, &mut lowered.constants, uniforms))
+                }
+                Node::Uniform(index) => {
+                    optimizer::Node::Const(optimizer::Scalar::Named(index as u32))
+                }
+                Node::Binary(op, a, b) => optimizer::Node::Binary(bin(op), at(a), at(b)),
+                Node::Unary(op, a) => optimizer::Node::Unary(optimizer::Function(op as u16), at(a)),
+                Node::Cmp(op, a, b) => optimizer::Node::Cmp(cmp(op), at(a), at(b)),
+                Node::MatMul(..) | Node::Dot(..) | Node::View(..) => {
+                    unreachable!("refused by `elementwise_nodes`")
+                }
+            };
+            lowered.position[id] = lowered.nodes.len();
+            lowered.nodes.push(node);
+        }
+        if lowered.loads.len() > MAX_LOADS {
+            return Err(ProgramError::TooManyLoads(lowered.loads.len()));
+        }
+        Ok(lowered)
+    }
+}
+
+/// A builder's nodes in the optimizer's terms.
+struct Lowered<T> {
+    nodes: Vec<optimizer::Node>,
+    /// Where each of the builder's nodes is in `nodes`.
+    position: Vec<usize>,
+    /// Each distinct slot and remap. The optimizer sees the index here as a
+    /// remap code.
+    loads: Vec<(u8, Remap)>,
+    /// The named constants. Uniforms come first, each its own name whatever
+    /// its value.
+    constants: Vec<T>,
+}
+
+impl<T> Lowered<T> {
+    fn load(&mut self, slot: u8, remap: Remap) -> Result<optimizer::Node, ProgramError> {
+        let load = (slot, remap);
+        let known = self.loads.iter().position(|&known| known == load);
+        let code = known.unwrap_or_else(|| {
+            self.loads.push(load);
+            self.loads.len() - 1
+        });
+        let remap = u8::try_from(code).map_err(|_| ProgramError::TooManyLoads(code))?;
+        Ok(optimizer::Node::Load { slot, remap })
     }
 }

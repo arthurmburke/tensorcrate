@@ -9,6 +9,7 @@
 
 use crate::errors::Error;
 use crate::numbers::Field;
+use crate::tensors::backend::{Region, Strided};
 use crate::tensors::{
     Backend, CsrMatrix, DiagonalOperator, LinearOperator, Matrix, OperatorBackend, Triangle,
     TriangularFactors, TriangularOperator, Vector,
@@ -29,6 +30,18 @@ pub struct GmresOptions {
     pub max_iterations: usize,
     pub relative_tolerance: f64,
     pub absolute_tolerance: f64,
+}
+
+impl GmresOptions {
+    fn validate(&self) -> Result<(), Error> {
+        let valid = |tolerance: f64| tolerance.is_finite() && tolerance >= 0.0;
+        if self.restart == 0 || !valid(self.relative_tolerance) || !valid(self.absolute_tolerance) {
+            return Err(Error::InvalidArgument(
+                "GMRES requires a positive restart and finite nonnegative tolerances".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Default for GmresOptions {
@@ -356,175 +369,241 @@ fn solve<T: Field, B: OperatorBackend<T>, O: LinearOperator<T, B> + ?Sized>(
             "GMRES requires square compatible operator, vectors and preconditioner",
         ));
     }
-    if options.restart == 0
-        || !options.relative_tolerance.is_finite()
-        || !options.absolute_tolerance.is_finite()
-        || options.relative_tolerance < 0.0
-        || options.absolute_tolerance < 0.0
-    {
-        return Err(Error::InvalidArgument(
-            "GMRES requires a positive restart and finite nonnegative tolerances".into(),
-        ));
-    }
-    let rhs_norm = B::norm(b.storage(), n);
-    let tolerance = options
-        .absolute_tolerance
-        .max(options.relative_tolerance * rhs_norm);
-    let mut work = Vector::<T, B>::filled(n, T::zero());
+    options.validate()?;
     let mut report = SolveReport {
         reason: StopReason::IterationLimit,
         iterations: 0,
         residual_norm: f64::INFINITY,
         residual_history: Vec::new(),
     };
+    report.reason = iterate(
+        a,
+        b,
+        x,
+        options,
+        orthogonalization,
+        precondition,
+        &mut report,
+    );
+    Ok(report)
+}
+
+/// Restart cycles until one of them, or the true residual, gives a reason to
+/// stop.
+fn iterate<T: Field, B: OperatorBackend<T>, O: LinearOperator<T, B> + ?Sized>(
+    a: &O,
+    b: &Vector<T, B>,
+    x: &mut Vector<T, B>,
+    options: GmresOptions,
+    orthogonalization: Orthogonalization,
+    precondition: impl Fn(&Vector<T, B>, &mut Vector<T, B>),
+    report: &mut SolveReport,
+) -> StopReason {
+    let n = b.len();
+    let rhs_norm = B::norm(b.storage(), n);
     if !rhs_norm.is_finite() || !B::norm(x.storage(), n).is_finite() {
-        report.reason = StopReason::NonFinite;
-        return Ok(report);
+        return StopReason::NonFinite;
     }
-    let mut stopped = false;
+    let tolerance = options
+        .absolute_tolerance
+        .max(options.relative_tolerance * rhs_norm);
+    let mut work = Vector::<T, B>::filled(n, T::zero());
+    let mut input = Vector::<T, B>::filled(n, T::zero());
+    let mut breakdown = false;
     loop {
         a.apply(x, &mut work);
         B::axpby(b.storage(), work.storage_mut(), n, T::one(), -T::one());
-        let length = B::norm(work.storage(), n);
-        report.residual_norm = length;
-        report.residual_history.push(length);
-        if !length.is_finite() || !tolerance.is_finite() {
-            report.reason = StopReason::NonFinite;
-            return Ok(report);
+        let residual = B::norm(work.storage(), n);
+        report.residual_norm = residual;
+        report.residual_history.push(residual);
+        if !residual.is_finite() || !tolerance.is_finite() {
+            return StopReason::NonFinite;
         }
-        if length <= tolerance {
-            report.reason = StopReason::Converged;
-            return Ok(report);
+        if residual <= tolerance {
+            return StopReason::Converged;
         }
-        if stopped {
-            report.reason = StopReason::Breakdown;
-            return Ok(report);
+        if breakdown {
+            return StopReason::Breakdown;
         }
         if report.iterations == options.max_iterations {
-            return Ok(report);
+            return StopReason::IterationLimit;
         }
-        let m = options
+
+        let steps = options
             .restart
             .min(options.max_iterations - report.iterations)
             .min(n);
-        let mut basis = Vec::with_capacity(m + 1);
-        let mut packed = (B::BATCHED_ARNOLDI && orthogonalization == Orthogonalization::Backend)
-            .then(|| Matrix::<T, B>::filled(m + 1, n, T::zero()));
-        let mut first = work.to_backend::<B>();
-        B::scale(first.storage_mut(), 0, n, T::one() / T::from_real(length));
-        basis.push(first);
-        let mut preconditioned = Vec::with_capacity(m);
-        let mut h = vec![vec![T::zero(); m + 1]; m];
-        let mut c = vec![0.0; m];
-        let mut s = vec![T::zero(); m];
-        let mut g = vec![T::zero(); m + 1];
-        g[0] = T::from_real(length);
-        let mut input = Vector::filled(n, T::zero());
-        let mut count = 0;
-        let mut breakdown = false;
-        for j in 0..m {
-            let current = basis.last().unwrap();
-            precondition(current, &mut input);
-            if let Some(packed) = &mut packed {
-                use crate::tensors::backend::{Region, Strided};
-                B::strided_write(
-                    packed.storage_mut(),
-                    Region {
-                        source: current.storage(),
-                        shape: &[n],
-                        from: Strided {
-                            offset: 0,
-                            strides: &[1],
-                        },
-                        to: Strided {
-                            offset: j * n,
-                            strides: &[1],
-                        },
-                    },
-                );
-            }
-            preconditioned.push(input.to_backend::<B>());
+        let batched = B::BATCHED_ARNOLDI && orthogonalization == Orthogonalization::Backend;
+        let mut cycle = Cycle::new(&work, residual, steps, batched);
+        for _ in 0..steps {
+            precondition(cycle.direction(), &mut input);
             a.apply(&input, &mut work);
-            let (before, next) = if let Some(packed) = &packed {
-                let (coefficients, before, after) =
-                    B::orthogonalize(packed.storage(), n, j + 1, work.storage_mut());
-                h[j][..j + 1].copy_from_slice(&coefficients);
-                (before, after)
-            } else {
-                let before = B::norm(work.storage(), n);
-                for _ in 0..2 {
-                    for i in 0..=j {
-                        let projection = B::inner(basis[i].storage(), work.storage(), n);
-                        h[j][i] = h[j][i] + projection;
-                        B::axpby(
-                            basis[i].storage(),
-                            work.storage_mut(),
-                            n,
-                            -projection,
-                            T::one(),
-                        );
-                    }
-                }
-                (before, B::norm(work.storage(), n))
+            let Some(estimate) = cycle.step(&input, &mut work) else {
+                return StopReason::NonFinite;
             };
-            if !before.is_finite() || !next.is_finite() {
-                report.reason = StopReason::NonFinite;
-                return Ok(report);
-            }
-            h[j][j + 1] = T::from_real(next);
-            breakdown = next <= 10.0 * T::epsilon() * before;
-            if !breakdown {
-                let mut next_basis = work.to_backend::<B>();
-                B::scale(
-                    next_basis.storage_mut(),
-                    0,
-                    n,
-                    T::one() / T::from_real(next),
-                );
-                if packed.is_some() {
-                    basis.clear();
-                }
-                basis.push(next_basis);
-            }
-            for i in 0..j {
-                (h[j][i], h[j][i + 1]) = rotate(h[j][i], h[j][i + 1], c[i], s[i]);
-            }
-            (c[j], s[j]) = rotation(h[j][j], h[j][j + 1]);
-            (h[j][j], h[j][j + 1]) = rotate(h[j][j], h[j][j + 1], c[j], s[j]);
-            (g[j], g[j + 1]) = rotate(g[j], g[j + 1], c[j], s[j]);
             report.iterations += 1;
-            count = j + 1;
-            if breakdown || g[j + 1].magnitude() <= tolerance {
+            if cycle.breakdown || estimate <= tolerance {
                 break;
             }
         }
+        breakdown = cycle.breakdown;
+        let Some(candidate) = cycle.solution(x) else {
+            return StopReason::Breakdown;
+        };
+        if !B::norm(candidate.storage(), n).is_finite() {
+            return StopReason::NonFinite;
+        }
+        *x = candidate;
+    }
+}
+
+/// One restart cycle: an Arnoldi basis, and the least-squares problem over it
+/// kept triangular by rotations.
+struct Cycle<T: Field, B: OperatorBackend<T>> {
+    /// The orthonormal basis, or only its last vector when `packed` holds it.
+    basis: Vec<Vector<T, B>>,
+    /// The basis as rows, for a backend that orthogonalizes against all of it
+    /// at once.
+    packed: Option<Matrix<T, B>>,
+    /// Each basis vector, preconditioned.
+    preconditioned: Vec<Vector<T, B>>,
+    /// The Hessenberg matrix by columns, triangular once rotated.
+    columns: Vec<Vec<T>>,
+    rotations: Vec<(f64, T)>,
+    /// The rotated right-hand side. Its last entry is the residual's norm.
+    rhs: Vec<T>,
+    /// Whether the last step left nothing outside the basis.
+    breakdown: bool,
+}
+
+impl<T: Field, B: OperatorBackend<T>> Cycle<T, B> {
+    /// A cycle of at most `steps` from `residual`, whose norm is `norm`.
+    fn new(residual: &Vector<T, B>, norm: f64, steps: usize, batched: bool) -> Self {
+        let mut basis = Vec::with_capacity(steps + 1);
+        basis.push(normalized(residual, norm));
+        Cycle {
+            basis,
+            packed: batched.then(|| Matrix::filled(steps + 1, residual.len(), T::zero())),
+            preconditioned: Vec::with_capacity(steps),
+            columns: Vec::with_capacity(steps),
+            rotations: Vec::with_capacity(steps),
+            rhs: vec![T::from_real(norm)],
+            breakdown: false,
+        }
+    }
+
+    /// The newest basis vector.
+    fn direction(&self) -> &Vector<T, B> {
+        self.basis
+            .last()
+            .expect("a cycle starts with one basis vector")
+    }
+
+    /// Extend the basis by `image`, the operator applied to `input`, the
+    /// preconditioned [`direction`](Self::direction). Returns the estimated
+    /// residual norm, or `None` if the arithmetic left the finite numbers.
+    fn step(&mut self, input: &Vector<T, B>, image: &mut Vector<T, B>) -> Option<f64> {
+        self.preconditioned.push(input.to_backend::<B>());
+        let (mut column, before, after) = self.orthogonalize(image);
+        if !before.is_finite() || !after.is_finite() {
+            return None;
+        }
+        self.breakdown = after <= 10.0 * T::epsilon() * before;
+        if !self.breakdown {
+            let next = normalized(image, after);
+            if self.packed.is_some() {
+                self.basis.clear();
+            }
+            self.basis.push(next);
+        }
+
+        let last = column.len();
+        column.push(T::from_real(after));
+        for (i, &(c, s)) in self.rotations.iter().enumerate() {
+            (column[i], column[i + 1]) = rotate(column[i], column[i + 1], c, s);
+        }
+        let (c, s) = rotation(column[last - 1], column[last]);
+        (column[last - 1], column[last]) = rotate(column[last - 1], column[last], c, s);
+        let (kept, estimate) = rotate(self.rhs[last - 1], T::zero(), c, s);
+        self.rhs[last - 1] = kept;
+        self.rhs.push(estimate);
+        self.rotations.push((c, s));
+        self.columns.push(column);
+        Some(estimate.magnitude())
+    }
+
+    /// Remove the basis from `image`. Returns its coefficients, and the norm of
+    /// `image` before and after.
+    fn orthogonalize(&mut self, image: &mut Vector<T, B>) -> (Vec<T>, f64, f64) {
+        let n = image.len();
+        let step = self.columns.len();
+        if let Some(packed) = &mut self.packed {
+            let strided = |offset| Strided {
+                offset,
+                strides: &[1],
+            };
+            let newest = Region {
+                source: self.basis[self.basis.len() - 1].storage(),
+                shape: &[n],
+                from: strided(0),
+                to: strided(step * n),
+            };
+            B::strided_write(packed.storage_mut(), newest);
+            return B::orthogonalize(packed.storage(), n, step + 1, image.storage_mut());
+        }
+        let before = B::norm(image.storage(), n);
+        let mut coefficients = vec![T::zero(); step + 1];
+        // A second pass removes what rounding left behind in the first.
+        for _ in 0..2 {
+            for (basis, coefficient) in self.basis.iter().zip(&mut coefficients) {
+                let projection = B::inner(basis.storage(), image.storage(), n);
+                *coefficient = *coefficient + projection;
+                B::axpby(
+                    basis.storage(),
+                    image.storage_mut(),
+                    n,
+                    -projection,
+                    T::one(),
+                );
+            }
+        }
+        (coefficients, before, B::norm(image.storage(), n))
+    }
+
+    /// `x` plus the correction that minimizes the residual over the basis, or
+    /// `None` if the triangular system is singular.
+    fn solution(self, x: &Vector<T, B>) -> Option<Vector<T, B>> {
+        let count = self.columns.len();
         let mut coefficients = vec![T::zero(); count];
         for i in (0..count).rev() {
-            let mut value = g[i];
-            for j in i + 1..count {
-                value = value - h[j][i] * coefficients[j];
+            let mut value = self.rhs[i];
+            for (column, &coefficient) in self.columns.iter().zip(&coefficients).skip(i + 1) {
+                value = value - column[i] * coefficient;
             }
-            if h[i][i].is_zero() {
-                report.reason = StopReason::Breakdown;
-                return Ok(report);
+            let diagonal = self.columns[i][i];
+            if diagonal.is_zero() {
+                return None;
             }
-            coefficients[i] = value / h[i][i];
+            coefficients[i] = value / diagonal;
         }
-        let mut candidate = x.to_backend::<B>();
-        for (coefficient, z) in coefficients.into_iter().zip(preconditioned) {
+        let mut solution = x.to_backend::<B>();
+        for (coefficient, z) in coefficients.into_iter().zip(&self.preconditioned) {
             B::axpby(
                 z.storage(),
-                candidate.storage_mut(),
-                n,
+                solution.storage_mut(),
+                x.len(),
                 coefficient,
                 T::one(),
             );
         }
-        if !B::norm(candidate.storage(), n).is_finite() {
-            report.reason = StopReason::NonFinite;
-            return Ok(report);
-        }
-        *x = candidate;
-        stopped = breakdown;
+        Some(solution)
     }
+}
+
+/// A copy of `vector` divided by `norm`.
+fn normalized<T: Field, B: OperatorBackend<T>>(vector: &Vector<T, B>, norm: f64) -> Vector<T, B> {
+    let mut unit = vector.to_backend::<B>();
+    let scale = T::one() / T::from_real(norm);
+    B::scale(unit.storage_mut(), 0, vector.len(), scale);
+    unit
 }
