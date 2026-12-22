@@ -27,14 +27,18 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
-use super::super::{Axis, Kernels, Matrix, Vector};
-use super::{
-    Algebra, BinaryOp, Builder, CostModel, DType, Decl, Element, Fusable, FusableMut, MAX_INPUTS,
-    Meta, Node, Output, Place, Program, ProgramError, Remap, Var, algebra, axis_sum, dtype_of,
-    load_unfused, narrow,
-};
+use tensorcrate_fusion::CostModel;
+
+use super::builder::{Builder, Decl, Meta, Node, Var};
+use super::operand::{Element, Fusable, FusableMut};
+use super::optimize::{Algebra, algebra};
+use super::program::{DType, MAX_INPUTS, Program, ProgramError, Remap, dtype_of};
+use super::rows::axis_sum;
+use super::unfused::{load_unfused, narrow};
+use super::view::{Output, Place};
 use crate::numbers::Real;
 use crate::tensors::layout::{Dims, broadcast_shape};
+use crate::tensors::{Axis, BinaryOp, Kernels, Matrix, Vector};
 
 /// What a kernel of a [`Graph`] reads or writes besides its program's own
 /// constants.
@@ -182,6 +186,28 @@ enum Work {
     Final { done: HashSet<usize> },
 }
 
+impl Work {
+    /// The node whose value this leaves in a temporary.
+    fn temp(&self) -> Option<usize> {
+        match *self {
+            Work::Materialize { root, .. } => Some(root),
+            Work::Product { node, .. } | Work::Sum { node, .. } => Some(node),
+            Work::Final { .. } => None,
+        }
+    }
+
+    /// The elementwise region this computes, and the nodes computed before it.
+    /// `last` is the region of [`Work::Final`].
+    fn region(&self, last: &[Root]) -> (Vec<Root>, &HashSet<usize>) {
+        match self {
+            Work::Materialize { root, done } => (vec![(*root, Dest::Temp(*root))], done),
+            Work::Sum { node, root, done } => (vec![(*root, Dest::Temp(*node))], done),
+            Work::Final { done } => (last.to_vec(), done),
+            Work::Product { .. } => unreachable!("a product is not a region"),
+        }
+    }
+}
+
 /// Where a region's root goes.
 #[derive(Copy, Clone, Debug)]
 enum Dest {
@@ -190,11 +216,23 @@ enum Dest {
     Update(usize),
 }
 
+/// A node a region computes, and where its value goes.
+type Root = (usize, Dest);
+
 /// What a region reads besides inputs: each temporary, and whether only as
 /// itself rather than through a remap; and whether it reads row statistics.
 struct Survey {
     temps: HashMap<usize, bool>,
     statistics: bool,
+}
+
+/// The region a matrix product computes in the same kernel.
+#[derive(Copy, Clone)]
+struct Epilogue {
+    /// The region's position in the schedule.
+    region: usize,
+    /// Whether anything else reads the product, so that it is stored too.
+    keep: bool,
 }
 
 /// A region's program, and what it reads and writes.
@@ -203,6 +241,18 @@ struct Built<T> {
     reads: Vec<Value>,
     writes: Vec<Write>,
     uniforms: Vec<(usize, usize)>,
+}
+
+impl<T> Built<T> {
+    fn stage(self, kind: Kind) -> Stage<T> {
+        Stage {
+            kind,
+            program: Some(self.program),
+            reads: self.reads,
+            writes: self.writes,
+            uniforms: self.uniforms,
+        }
+    }
 }
 
 impl<T: Real> Builder<T> {
@@ -222,8 +272,82 @@ impl<T: Real> Builder<T> {
         model: &CostModel,
         algebra: Algebra,
     ) -> Result<Graph<T>, ProgramError> {
-        // The graph's stores: the in-place tensors first, then the outputs.
-        let mut roots: Vec<(usize, Dest)> = Vec::new();
+        let roots = self.graph_roots()?;
+        let work = self.schedule(&roots);
+        let epilogues = self.epilogues(&work, &roots);
+        let fused: HashSet<usize> = epilogues.values().map(|epilogue| epilogue.region).collect();
+
+        let mut stages = Vec::new();
+        for (at, item) in work.iter().enumerate() {
+            if fused.contains(&at) {
+                continue;
+            }
+            let stage = match *item {
+                Work::Product { node, a, b } => {
+                    let kind = Kind::Product { a, b };
+                    match epilogues.get(&at) {
+                        None => Stage {
+                            kind,
+                            program: None,
+                            reads: Vec::new(),
+                            writes: vec![Write::Temp(node)],
+                            uniforms: Vec::new(),
+                        },
+                        Some(&Epilogue { region, keep }) => {
+                            let (region, done) = work[region].region(&roots);
+                            let mut built =
+                                self.region(&region, done, Some(node), keep, model, algebra)?;
+                            // The product itself is read from the kernel.
+                            built.reads.remove(0);
+                            built.stage(kind)
+                        }
+                    }
+                }
+                Work::Sum { node, .. } => {
+                    let (region, done) = item.region(&roots);
+                    let shape = self.meta[node].dims;
+                    self.region(&region, done, None, false, model, algebra)?
+                        .stage(Kind::Sum { shape })
+                }
+                // Outputs that are each a temporary already of the graph's
+                // shape need no kernel to write them.
+                Work::Final { ref done } if self.stored_as_computed(&roots, done) => Stage {
+                    kind: Kind::Store,
+                    program: None,
+                    reads: roots.iter().map(|&(id, _)| Value::Temp(id)).collect(),
+                    writes: (0..self.outputs.len()).map(Write::Output).collect(),
+                    uniforms: Vec::new(),
+                },
+                Work::Materialize { .. } | Work::Final { .. } => {
+                    let (region, done) = item.region(&roots);
+                    let last = matches!(item, Work::Final { .. });
+                    self.region(&region, done, None, false, model, algebra)?
+                        .stage(Kind::Elementwise { last })
+                }
+            };
+            stages.push(stage);
+        }
+
+        let space = self
+            .space_of(&roots)
+            .ok_or(ProgramError::OutputShape { output: 0 })?;
+        Ok(Graph {
+            stages,
+            space,
+            updates: self
+                .updates
+                .iter()
+                .map(|&(dtype, dims, _)| (dtype, dims))
+                .collect(),
+            outputs: self.outputs.iter().map(|&(dtype, _)| dtype).collect(),
+            inputs: self.inputs,
+            uniforms: self.uniforms,
+        })
+    }
+
+    /// The graph's stores: the in-place tensors first, then the outputs.
+    fn graph_roots(&self) -> Result<Vec<Root>, ProgramError> {
+        let mut roots = Vec::new();
         for (k, &(_, _, value)) in self.updates.iter().enumerate() {
             let value = value.ok_or(ProgramError::OutputNotStoredOnce { output: k as u8 })?;
             roots.push((value.id(), Dest::Update(k)));
@@ -234,8 +358,11 @@ impl<T: Real> Builder<T> {
         if roots.is_empty() {
             return Err(ProgramError::NoOutputs);
         }
+        Ok(roots)
+    }
 
-        // Every product the stores read, in order: operands come first.
+    /// Every product `roots` read, in order: operands come first.
+    fn products(&self, roots: &[Root]) -> Vec<usize> {
         let mut products = Vec::new();
         let mut seen = HashSet::new();
         let mut pending: Vec<usize> = roots.iter().map(|&(id, _)| id).collect();
@@ -254,12 +381,15 @@ impl<T: Real> Builder<T> {
             }
         }
         products.sort_unstable();
+        products
+    }
 
-        // Each product, after what it needs computed first. `done` is every
-        // node a later kernel reads as a temporary rather than computing.
+    /// Each product after what it needs computed first, and then `roots`.
+    fn schedule(&mut self, roots: &[Root]) -> Vec<Work> {
+        // Every node a later kernel reads as a temporary rather than computing.
         let mut done = HashSet::new();
         let mut work = Vec::new();
-        for &node in &products {
+        for node in self.products(roots) {
             match self.nodes[node] {
                 Node::MatMul(a, b) => {
                     let a = self.product_operand(a, &mut done, &mut work);
@@ -280,182 +410,73 @@ impl<T: Real> Builder<T> {
             done.insert(node);
         }
         work.push(Work::Final { done });
+        work
+    }
 
-        // A region that reads a product as itself, at its shape, and after
-        // everything else it reads, is that product's epilogue — unless it
-        // updates tensors in place or reads row statistics, which an epilogue
-        // cannot.
+    /// The epilogue of each product in `work` that has one, by the product's
+    /// position.
+    ///
+    /// A region is a product's epilogue if it reads the product as itself, at
+    /// its shape, and after everything else it reads. An epilogue cannot update
+    /// tensors in place or read row statistics.
+    fn epilogues(&self, work: &[Work], roots: &[Root]) -> HashMap<usize, Epilogue> {
         let producer: HashMap<usize, usize> = work
             .iter()
             .enumerate()
-            .filter_map(|(at, item)| match *item {
-                Work::Materialize { root, .. } => Some((root, at)),
-                Work::Product { node, .. } | Work::Sum { node, .. } => Some((node, at)),
-                Work::Final { .. } => None,
-            })
+            .filter_map(|(at, item)| Some((item.temp()?, at)))
             .collect();
         let surveys: Vec<Option<Survey>> = work
             .iter()
             .map(|item| match item {
-                Work::Materialize { root, done } => Some(self.survey(&[*root], done)),
-                Work::Sum { root, done, .. } => Some(self.survey(&[*root], done)),
-                Work::Final { done } => {
-                    let ids: Vec<usize> = roots.iter().map(|&(id, _)| id).collect();
-                    Some(self.survey(&ids, done))
-                }
                 Work::Product { .. } => None,
+                _ => {
+                    let (region, done) = item.region(roots);
+                    Some(self.survey(&region, done))
+                }
             })
             .collect();
-        let mut epilogue: Vec<Option<usize>> = vec![None; work.len()];
-        let mut fused = vec![false; work.len()];
-        for (at, item) in work.iter().enumerate() {
+        let read_elsewhere = |node: usize, region: usize| {
+            let temp = Value::Temp(node);
+            work.iter()
+                .zip(&surveys)
+                .enumerate()
+                .any(|(at, (item, survey))| {
+                    at != region
+                        && match item {
+                            Work::Product { a, b, .. } => *a == temp || *b == temp,
+                            _ => survey
+                                .as_ref()
+                                .is_some_and(|survey| survey.temps.contains_key(&node)),
+                        }
+                })
+        };
+
+        let mut epilogues = HashMap::new();
+        for (region, (item, survey)) in work.iter().zip(&surveys).enumerate() {
             let space = match item {
                 Work::Materialize { root, .. } => Some(self.meta[*root].dims),
-                Work::Final { .. } if self.updates.is_empty() => self.space_of(&roots),
+                Work::Final { .. } if self.updates.is_empty() => self.space_of(roots),
                 _ => continue,
             };
-            let survey = surveys[at].as_ref().expect("surveyed above");
-            if survey.statistics {
+            let Some(survey) = survey.as_ref().filter(|survey| !survey.statistics) else {
                 continue;
-            }
+            };
             let Some((&temp, &direct)) = survey.temps.iter().max_by_key(|(temp, _)| producer[temp])
             else {
                 continue;
             };
             let from = producer[&temp];
-            let product = matches!(work[from], Work::Product { .. });
-            if product && direct && epilogue[from].is_none() && space == Some(self.meta[temp].dims)
+            if direct
+                && matches!(work[from], Work::Product { .. })
+                && space == Some(self.meta[temp].dims)
             {
-                epilogue[from] = Some(at);
-                fused[at] = true;
+                epilogues.entry(from).or_insert_with(|| Epilogue {
+                    region,
+                    keep: read_elsewhere(temp, region),
+                });
             }
         }
-
-        // A product with an epilogue stores itself too only if something
-        // else reads it.
-        let read_elsewhere = |node: usize, epilogue: usize| {
-            work.iter().enumerate().any(|(at, item)| {
-                at != epilogue
-                    && match item {
-                        Work::Product { a, b, .. } => {
-                            *a == Value::Temp(node) || *b == Value::Temp(node)
-                        }
-                        _ => surveys[at]
-                            .as_ref()
-                            .is_some_and(|survey| survey.temps.contains_key(&node)),
-                    }
-            })
-        };
-
-        let final_roots: Vec<(usize, Dest)> = roots.clone();
-        let region_of = |item: &Work| -> (Vec<(usize, Dest)>, HashSet<usize>) {
-            match item {
-                Work::Materialize { root, done } => {
-                    (vec![(*root, Dest::Temp(*root))], done.clone())
-                }
-                Work::Final { done } => (final_roots.clone(), done.clone()),
-                _ => unreachable!("only regions are epilogues"),
-            }
-        };
-        let mut stages = Vec::new();
-        for (at, item) in work.iter().enumerate() {
-            if fused[at] {
-                continue;
-            }
-            let stage = match *item {
-                Work::Product { node, a, b } => match epilogue[at] {
-                    None => Stage {
-                        kind: Kind::Product { a, b },
-                        program: None,
-                        reads: Vec::new(),
-                        writes: vec![Write::Temp(node)],
-                        uniforms: Vec::new(),
-                    },
-                    Some(region) => {
-                        let (region_roots, region_done) = region_of(&work[region]);
-                        let keep = read_elsewhere(node, region);
-                        let built = self.region(
-                            &region_roots,
-                            &region_done,
-                            Some(node),
-                            keep,
-                            model,
-                            algebra,
-                        )?;
-                        Stage {
-                            kind: Kind::Product { a, b },
-                            program: Some(built.program),
-                            reads: built.reads[1..].to_vec(),
-                            writes: built.writes,
-                            uniforms: built.uniforms,
-                        }
-                    }
-                },
-                Work::Sum {
-                    node,
-                    root,
-                    ref done,
-                } => {
-                    let built = self.region(
-                        &[(root, Dest::Temp(node))],
-                        done,
-                        None,
-                        false,
-                        model,
-                        algebra,
-                    )?;
-                    Stage {
-                        kind: Kind::Sum {
-                            shape: self.meta[node].dims,
-                        },
-                        program: Some(built.program),
-                        reads: built.reads,
-                        writes: built.writes,
-                        uniforms: built.uniforms,
-                    }
-                }
-                // Outputs that are each a temporary already of the graph's
-                // shape need no kernel to write them.
-                Work::Final { ref done } if self.stored_as_computed(&roots, done) => Stage {
-                    kind: Kind::Store,
-                    program: None,
-                    reads: roots.iter().map(|&(id, _)| Value::Temp(id)).collect(),
-                    writes: (0..self.outputs.len()).map(Write::Output).collect(),
-                    uniforms: Vec::new(),
-                },
-                Work::Materialize { .. } | Work::Final { .. } => {
-                    let (region_roots, region_done) = region_of(item);
-                    let built =
-                        self.region(&region_roots, &region_done, None, false, model, algebra)?;
-                    Stage {
-                        kind: Kind::Elementwise {
-                            last: matches!(item, Work::Final { .. }),
-                        },
-                        program: Some(built.program),
-                        reads: built.reads,
-                        writes: built.writes,
-                        uniforms: built.uniforms,
-                    }
-                }
-            };
-            stages.push(stage);
-        }
-
-        let space = self
-            .space_of(&roots)
-            .ok_or(ProgramError::OutputShape { output: 0 })?;
-        Ok(Graph {
-            stages,
-            inputs: self.inputs.clone(),
-            updates: self
-                .updates
-                .iter()
-                .map(|&(dtype, dims, _)| (dtype, dims))
-                .collect(),
-            outputs: self.outputs.iter().map(|&(dtype, _)| dtype).collect(),
-            space,
-            uniforms: self.uniforms.clone(),
-        })
+        epilogues
     }
 
     /// What a matrix product reads as operand `x`: a given matrix where it
@@ -482,7 +503,7 @@ impl<T: Real> Builder<T> {
 
     /// Whether `roots` are only outputs, each a different temporary in `done`
     /// already of the shape they all have.
-    fn stored_as_computed(&self, roots: &[(usize, Dest)], done: &HashSet<usize>) -> bool {
+    fn stored_as_computed(&self, roots: &[Root], done: &HashSet<usize>) -> bool {
         let Some(space) = self.space_of(roots) else {
             return false;
         };
@@ -494,7 +515,7 @@ impl<T: Real> Builder<T> {
     }
 
     /// The shape `roots` and the in-place tensors broadcast to, if they do.
-    fn space_of(&self, roots: &[(usize, Dest)]) -> Option<Dims> {
+    fn space_of(&self, roots: &[Root]) -> Option<Dims> {
         let mut space = Dims::default();
         for &(_, dims, _) in &self.updates {
             space = broadcast_shape(&space, &dims)?;
@@ -507,13 +528,13 @@ impl<T: Real> Builder<T> {
 
     /// The temporaries the region of `roots` reads, stopping at those in
     /// `done`, and whether it reads row statistics.
-    fn survey(&self, roots: &[usize], done: &HashSet<usize>) -> Survey {
+    fn survey(&self, roots: &[Root], done: &HashSet<usize>) -> Survey {
         let mut survey = Survey {
             temps: HashMap::new(),
             statistics: false,
         };
         let mut seen = HashSet::new();
-        let mut pending = roots.to_vec();
+        let mut pending: Vec<usize> = roots.iter().map(|&(id, _)| id).collect();
         while let Some(id) = pending.pop() {
             if !seen.insert(id) {
                 continue;
@@ -541,7 +562,7 @@ impl<T: Real> Builder<T> {
     /// an epilogue's — and with `keep` it is also stored as is, last.
     fn region(
         &self,
-        roots: &[(usize, Dest)],
+        roots: &[Root],
         done: &HashSet<usize>,
         product: Option<usize>,
         keep: bool,

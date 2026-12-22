@@ -293,33 +293,28 @@ impl<T: Float> Cos for Complex<T> {
     }
 }
 
-/// Where `|tanh x|` rounds to one. Past it `sinh` and `cosh` agree, and their
-/// quotient would overflow long before they do.
-fn hyperbolic_limit<T: Float>() -> T {
+/// The parts of `tanh(x + iy) = (sinh 2x + i·sin 2y) / (cosh 2x + cos 2y)`.
+///
+/// Past the `x` where `|tanh x|` rounds to one, `sinh` and `cosh` agree and would
+/// go on to overflow, so the imaginary part takes its limit `4·sin y·cos y·e^(−2|x|)`.
+fn tanh_parts<T: Float>(x: T, y: T) -> (T, T) {
     let two = T::one() + T::one();
-    T::one() - T::epsilon().ln() / two
-}
-
-/// `Im tanh(x + iy)` for `x` past [`hyperbolic_limit`]: `4·sin y·cos y·e^(−2|x|)`.
-fn hyperbolic_tail<T: Float>(x: T, y: T) -> T {
-    let two = T::one() + T::one();
-    two * two * y.sin() * y.cos() * (-two * x.abs()).exp()
+    if x.abs() > T::one() - T::epsilon().ln() / two {
+        let tail = two * two * y.sin() * y.cos() * (-two * x.abs()).exp();
+        return (T::one().copysign(x), tail);
+    }
+    let (x2, y2) = (x * two, y * two);
+    let denom = x2.cosh() + y2.cos();
+    (x2.sinh() / denom, y2.sin() / denom)
 }
 
 impl<T: Float> Tan for Complex<T> {
     type Output = Complex<T>;
-    /// `tan(a + bi) = (sin 2a + i·sinh 2b) / (cos 2a + cosh 2b)`.
+    /// `tan(a + bi) = (sin 2a + i·sinh 2b) / (cos 2a + cosh 2b)`, which is
+    /// `tanh(b + ai)` with its parts exchanged.
     fn tan(self) -> Complex<T> {
-        let two = T::one() + T::one();
-        if self.im.abs() > hyperbolic_limit::<T>() {
-            return Complex::new(
-                hyperbolic_tail(self.im, self.real),
-                T::one().copysign(self.im),
-            );
-        }
-        let (a2, b2) = (self.real * two, self.im * two);
-        let denom = a2.cos() + b2.cosh();
-        Complex::new(a2.sin() / denom, b2.sinh() / denom)
+        let (im, real) = tanh_parts(self.im, self.real);
+        Complex::new(real, im)
     }
 }
 
@@ -425,16 +420,8 @@ impl<T: Float + Coefficient> Tanh for Complex<T> {
 
     /// `tanh(a + bi) = (sinh 2a + i·sin 2b) / (cosh 2a + cos 2b)`.
     fn tanh(self) -> Complex<T> {
-        if self.real.abs() > hyperbolic_limit::<T>() {
-            return Complex::new(
-                T::one().copysign(self.real),
-                hyperbolic_tail(self.real, self.im),
-            );
-        }
-        let two = T::one() + T::one();
-        let (a2, b2) = (self.real * two, self.im * two);
-        let denom = a2.cosh() + b2.cos();
-        Complex::new(a2.sinh() / denom, b2.sin() / denom)
+        let (real, im) = tanh_parts(self.real, self.im);
+        Complex::new(real, im)
     }
 }
 

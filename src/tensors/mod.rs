@@ -99,6 +99,7 @@ pub mod tape;
 mod chain;
 mod cross;
 mod csr;
+mod elementwise;
 pub(crate) mod fft;
 mod hermitian;
 mod host_inplace;

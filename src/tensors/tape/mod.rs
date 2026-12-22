@@ -157,6 +157,7 @@ use std::marker::PhantomData;
 use std::ops::{Add, Div, Mul, Rem, Sub};
 use std::rc::Rc;
 
+use super::elementwise::{Elementwise, picking, share_against, shares, sum_of};
 use super::{
     Analytic, Backend, BinaryOp, Compare, Host, Kernels, Matrix, Tensor, Transposed, Vector,
 };
@@ -551,38 +552,6 @@ impl<B: Kernels<E>, E: Real> ScalarVar<'_, B, E> {
 
 // ---- helpers ----------------------------------------------------------------
 
-fn vector_op<B: Kernels<E>, E: Real>(
-    a: &Vector<E, B>,
-    b: &Vector<E, B>,
-    op: BinaryOp,
-) -> Vector<E, B> {
-    B::vector_elementwise(a, b, op)
-}
-
-fn matrix_op<B: Kernels<E>, E: Real>(
-    a: &Matrix<E, B>,
-    b: &Matrix<E, B>,
-    op: BinaryOp,
-) -> Matrix<E, B> {
-    B::matrix_elementwise(a, b, op)
-}
-
-fn negated_vector<B: Kernels<E>, E: Real>(v: &Vector<E, B>) -> Vector<E, B> {
-    B::vector_broadcast(v, -E::one(), BinaryOp::Mul, false)
-}
-
-fn negated_matrix<B: Kernels<E>, E: Real>(m: &Matrix<E, B>) -> Matrix<E, B> {
-    B::matrix_broadcast(m, -E::one(), BinaryOp::Mul, false)
-}
-
-/// The sum of a slice, read in place.
-fn sum_of<E: Real>(values: &[E]) -> E {
-    if let Some(total) = crate::compact::reduce(values, super::Reduce::Sum) {
-        return total;
-    }
-    values.iter().fold(E::zero(), |total, &value| total + value)
-}
-
 /// Elementwise `trunc(a / b)`, the locally constant quotient behind `%`.
 ///
 /// There is no truncation kernel, so this reads both operands in place — free on
@@ -749,6 +718,151 @@ impl<'t, B: Kernels<E>, E: Real> ScalarVar<'t, B, E> {
     }
 }
 
+// ---- elementwise rules ------------------------------------------------------
+
+/// The adjoints of `a` and `b` in `c = a op b`, from the adjoint of `c`.
+/// Only `%` asks for `trunc(a / b)`.
+fn adjoints<V: Elementwise>(
+    adjoint: &V,
+    (a, b): (&V, &V),
+    op: BinaryOp,
+    truncated_quotient: impl FnOnce() -> V,
+) -> (V, V) {
+    match op {
+        BinaryOp::Add => (adjoint.copied(), adjoint.copied()),
+        BinaryOp::Sub => (adjoint.copied(), adjoint.negated()),
+        BinaryOp::Mul => (adjoint.combine(b, op), adjoint.combine(a, op)),
+        // ā += c̄/b, b̄ −= c̄·a/b²
+        BinaryOp::Div => {
+            let squared = b.combine(b, BinaryOp::Mul);
+            let scaled = adjoint.combine(a, BinaryOp::Mul).combine(&squared, op);
+            (adjoint.combine(b, op), scaled.negated())
+        }
+        // The quotient is locally constant, so b̄ −= c̄·trunc(a/b).
+        BinaryOp::Rem => {
+            let scaled = adjoint.combine(&truncated_quotient(), BinaryOp::Mul);
+            (adjoint.copied(), scaled.negated())
+        }
+    }
+}
+
+/// The elementwise operations, which read the same for vectors and matrices.
+macro_rules! elementwise_methods {
+    ($Var:ident, $rebuild:expr) => {
+        impl<'t, B: Kernels<E>, E: Real> $Var<'t, B, E> {
+            fn binary(&self, rhs: &Self, op: BinaryOp) -> Self {
+                self.assert_same_tape(rhs);
+                let value = self.value().combine(rhs.value(), op);
+                let (left, right) = (self.node.clone(), rhs.node.clone());
+                self.record(value, move |adjoint| {
+                    let (a, b) = (left.value(), right.value());
+                    let quotient = || $rebuild(a, &truncated_quotient(a.as_slice(), b.as_slice()));
+                    let (left_adjoint, right_adjoint) = adjoints(adjoint, (a, b), op, quotient);
+                    left.accumulate(left_adjoint);
+                    right.accumulate(right_adjoint);
+                })
+            }
+
+            /// Elementwise larger of two recorded operands.
+            ///
+            /// The adjoint goes to whichever operand supplied the value, and splits
+            /// evenly where they tie, the convention [`Compare`] documents. The mask
+            /// is one `MaxShare` dispatch, so the rule stays on the backend.
+            pub fn maximum(&self, other: &Self) -> Self {
+                self.select(other, true)
+            }
+
+            /// Elementwise smaller of two recorded operands.
+            pub fn minimum(&self, other: &Self) -> Self {
+                self.select(other, false)
+            }
+
+            fn select(&self, other: &Self, largest: bool) -> Self {
+                self.assert_same_tape(other);
+                let value = self.value().compared(other.value(), picking(largest));
+                let (left, right) = (self.node.clone(), other.node.clone());
+                self.record(value, move |adjoint| {
+                    let (mine, theirs) = shares(left.value(), right.value(), largest);
+                    left.accumulate(adjoint.combine(&mine, BinaryOp::Mul));
+                    right.accumulate(adjoint.combine(&theirs, BinaryOp::Mul));
+                })
+            }
+
+            /// Elementwise maximum against a constant.
+            pub fn clamp_min(&self, floor: E) -> Self {
+                self.select_scalar(floor, true)
+            }
+
+            /// Elementwise minimum against a constant.
+            pub fn clamp_max(&self, ceiling: E) -> Self {
+                self.select_scalar(ceiling, false)
+            }
+
+            fn select_scalar(&self, scalar: E, largest: bool) -> Self {
+                let value = self.value().compared_scalar(scalar, picking(largest));
+                let parent = self.node.clone();
+                self.record(value, move |adjoint| {
+                    let share = share_against(parent.value(), scalar, largest);
+                    parent.accumulate(adjoint.combine(&share, BinaryOp::Mul));
+                })
+            }
+
+            /// Confine every element to `[floor, ceiling]`; the gradient is zero
+            /// wherever an element is pinned to a bound.
+            pub fn clamp(&self, floor: E, ceiling: E) -> Self {
+                self.clamp_min(floor).clamp_max(ceiling)
+            }
+
+            /// The rectifier `max(a, 0)`.
+            pub fn relu(&self) -> Self {
+                self.clamp_min(E::zero())
+            }
+
+            /// Elementwise absolute value, as `max(a, −a)`, which differentiates to
+            /// `sign(a)` with `sign(0) = 0`.
+            pub fn abs(&self) -> Self {
+                self.maximum(&self.scale(-E::one()))
+            }
+
+            /// Apply an analytic function elementwise: `ā += f'(a) ⊙ c̄`, in one
+            /// `unary_dual` dispatch.
+            pub fn analytic(&self, f: Analytic) -> Self {
+                let parent = self.node.clone();
+                self.record(self.value().unary(f), move |adjoint| {
+                    let (_, product) = parent.value().unary_dual(adjoint, f);
+                    parent.accumulate(product);
+                })
+            }
+
+            /// Negate every element.
+            pub fn neg(&self) -> Self {
+                self.scale(-E::one())
+            }
+
+            /// Multiply by a constant.
+            pub fn scale(&self, factor: E) -> Self {
+                let parent = self.node.clone();
+                self.record(self.value().times(factor), move |adjoint| {
+                    parent.accumulate(adjoint.times(factor));
+                })
+            }
+
+            /// Add a constant to every element, which leaves the derivative unchanged.
+            pub fn shift(&self, offset: E) -> Self {
+                let parent = self.node.clone();
+                self.record(self.value().plus(offset), move |adjoint| {
+                    parent.accumulate(adjoint.copied());
+                })
+            }
+        }
+    };
+}
+
+elementwise_methods!(VectorVar, |_, elements| Vector::build(elements));
+elementwise_methods!(MatrixVar, |a: &Matrix<E, B>, elements| {
+    Matrix::build(a.rows(), a.cols(), elements)
+});
+
 // ---- vectors ----------------------------------------------------------------
 
 impl<'t, B: Kernels<E>, E: Real> VectorVar<'t, B, E> {
@@ -760,158 +874,6 @@ impl<'t, B: Kernels<E>, E: Real> VectorVar<'t, B, E> {
     /// Whether this vector holds no elements.
     pub fn is_empty(&self) -> bool {
         self.node.value().is_empty()
-    }
-
-    fn binary(&self, rhs: &Self, op: BinaryOp) -> Self {
-        self.assert_same_tape(rhs);
-        let value = vector_op(self.value(), rhs.value(), op);
-        let (left, right) = (self.node.clone(), rhs.node.clone());
-        self.record(value, move |adjoint| match op {
-            BinaryOp::Add => {
-                left.accumulate(adjoint.duplicate());
-                right.accumulate(adjoint.duplicate());
-            }
-            BinaryOp::Sub => {
-                left.accumulate(adjoint.duplicate());
-                right.accumulate(negated_vector(adjoint));
-            }
-            // c = a ⊙ b
-            BinaryOp::Mul => {
-                left.accumulate(vector_op(adjoint, right.value(), BinaryOp::Mul));
-                right.accumulate(vector_op(adjoint, left.value(), BinaryOp::Mul));
-            }
-            // c = a / b: ā += c̄/b, b̄ −= c̄·a/b²
-            BinaryOp::Div => {
-                left.accumulate(vector_op(adjoint, right.value(), BinaryOp::Div));
-                let squared = vector_op(right.value(), right.value(), BinaryOp::Mul);
-                let scaled = vector_op(
-                    &vector_op(adjoint, left.value(), BinaryOp::Mul),
-                    &squared,
-                    BinaryOp::Div,
-                );
-                right.accumulate(negated_vector(&scaled));
-            }
-            // c = a % b: the quotient is locally constant, so b̄ −= c̄·trunc(a/b)
-            BinaryOp::Rem => {
-                left.accumulate(adjoint.duplicate());
-                let quotient = Vector::<E, B>::build(&truncated_quotient(
-                    left.value().as_slice(),
-                    right.value().as_slice(),
-                ));
-                let scaled = vector_op(adjoint, &quotient, BinaryOp::Mul);
-                right.accumulate(negated_vector(&scaled));
-            }
-        })
-    }
-
-    /// Elementwise larger of two recorded vectors.
-    ///
-    /// The adjoint goes to whichever operand supplied the value, and splits
-    /// evenly where they tie — the convention [`Compare`] documents. The mask is
-    /// one `MaxShare` dispatch, so the rule stays on the backend.
-    pub fn maximum(&self, other: &Self) -> Self {
-        self.select(other, true)
-    }
-
-    /// Elementwise smaller of two recorded vectors.
-    pub fn minimum(&self, other: &Self) -> Self {
-        self.select(other, false)
-    }
-
-    fn select(&self, other: &Self, largest: bool) -> Self {
-        self.assert_same_tape(other);
-        let op = if largest { Compare::Max } else { Compare::Min };
-        let value = B::vector_compare(self.value(), other.value(), op);
-        let (left, right) = (self.node.clone(), other.node.clone());
-        self.record(value, move |adjoint| {
-            let share = B::vector_compare(left.value(), right.value(), Compare::MaxShare);
-            let complement = B::vector_broadcast(&share, E::one(), BinaryOp::Sub, true);
-            let (mine, theirs) = if largest {
-                (&share, &complement)
-            } else {
-                (&complement, &share)
-            };
-            left.accumulate(B::vector_elementwise(adjoint, mine, BinaryOp::Mul));
-            right.accumulate(B::vector_elementwise(adjoint, theirs, BinaryOp::Mul));
-        })
-    }
-
-    /// Elementwise maximum against a constant.
-    pub fn clamp_min(&self, floor: E) -> Self {
-        self.select_scalar(floor, true)
-    }
-
-    /// Elementwise minimum against a constant.
-    pub fn clamp_max(&self, ceiling: E) -> Self {
-        self.select_scalar(ceiling, false)
-    }
-
-    /// Confine every element to `[floor, ceiling]`; the gradient is zero wherever
-    /// an element is pinned to a bound.
-    pub fn clamp(&self, floor: E, ceiling: E) -> Self {
-        self.clamp_min(floor).clamp_max(ceiling)
-    }
-
-    /// The rectifier `max(a, 0)`.
-    pub fn relu(&self) -> Self {
-        self.clamp_min(E::zero())
-    }
-
-    /// Elementwise absolute value, as `max(a, −a)`, which differentiates to
-    /// `sign(a)` with `sign(0) = 0`.
-    pub fn abs(&self) -> Self {
-        self.maximum(&self.scale(-E::one()))
-    }
-
-    fn select_scalar(&self, scalar: E, largest: bool) -> Self {
-        let op = if largest { Compare::Max } else { Compare::Min };
-        let value = B::vector_compare_scalar(self.value(), scalar, op, false);
-        let parent = self.node.clone();
-        self.record(value, move |adjoint| {
-            let share = B::vector_compare_scalar(parent.value(), scalar, Compare::MaxShare, false);
-            let weight = if largest {
-                share
-            } else {
-                B::vector_broadcast(&share, E::one(), BinaryOp::Sub, true)
-            };
-            parent.accumulate(B::vector_elementwise(adjoint, &weight, BinaryOp::Mul));
-        })
-    }
-
-    /// Apply an analytic function elementwise: `ā += f'(a) ⊙ ȳ`.
-    ///
-    /// The backward pass is one `unary_dual` dispatch — the kernel forward mode
-    /// uses, whose tangent output is exactly this product.
-    pub fn analytic(&self, f: Analytic) -> Self {
-        let value = B::vector_unary(self.value(), f);
-        let parent = self.node.clone();
-        self.record(value, move |adjoint| {
-            let (_, product) = B::vector_unary_dual(parent.value(), adjoint, f);
-            parent.accumulate(product);
-        })
-    }
-
-    /// Negate every element.
-    pub fn neg(&self) -> Self {
-        self.scale(-E::one())
-    }
-
-    /// Multiply by a constant.
-    pub fn scale(&self, factor: E) -> Self {
-        let value = B::vector_broadcast(self.value(), factor, BinaryOp::Mul, false);
-        let parent = self.node.clone();
-        self.record(value, move |adjoint| {
-            parent.accumulate(B::vector_broadcast(adjoint, factor, BinaryOp::Mul, false));
-        })
-    }
-
-    /// Add a constant to every element, which leaves the derivative unchanged.
-    pub fn shift(&self, offset: E) -> Self {
-        let value = B::vector_broadcast(self.value(), offset, BinaryOp::Add, false);
-        let parent = self.node.clone();
-        self.record(value, move |adjoint| {
-            parent.accumulate(adjoint.duplicate());
-        })
     }
 
     /// Sum of the elements: every element's gradient is the scalar's adjoint.
@@ -936,18 +898,8 @@ impl<'t, B: Kernels<E>, E: Real> VectorVar<'t, B, E> {
         };
         self.record_lazy(value, move |adjoint| {
             let scale = *adjoint;
-            left.accumulate(B::vector_broadcast(
-                right.value(),
-                scale,
-                BinaryOp::Mul,
-                false,
-            ));
-            right.accumulate(B::vector_broadcast(
-                left.value(),
-                scale,
-                BinaryOp::Mul,
-                false,
-            ));
+            left.accumulate(right.value().times(scale));
+            right.accumulate(left.value().times(scale));
         })
     }
 
@@ -1025,115 +977,6 @@ impl<'t, B: Kernels<E>, E: Real> MatrixVar<'t, B, E> {
         self.node.value().cols()
     }
 
-    fn binary(&self, rhs: &Self, op: BinaryOp) -> Self {
-        self.assert_same_tape(rhs);
-        let value = matrix_op(self.value(), rhs.value(), op);
-        let (left, right) = (self.node.clone(), rhs.node.clone());
-        self.record(value, move |adjoint| match op {
-            BinaryOp::Add => {
-                left.accumulate(adjoint.duplicate());
-                right.accumulate(adjoint.duplicate());
-            }
-            BinaryOp::Sub => {
-                left.accumulate(adjoint.duplicate());
-                right.accumulate(negated_matrix(adjoint));
-            }
-            BinaryOp::Mul => {
-                left.accumulate(matrix_op(adjoint, right.value(), BinaryOp::Mul));
-                right.accumulate(matrix_op(adjoint, left.value(), BinaryOp::Mul));
-            }
-            BinaryOp::Div => {
-                left.accumulate(matrix_op(adjoint, right.value(), BinaryOp::Div));
-                let squared = matrix_op(right.value(), right.value(), BinaryOp::Mul);
-                let scaled = matrix_op(
-                    &matrix_op(adjoint, left.value(), BinaryOp::Mul),
-                    &squared,
-                    BinaryOp::Div,
-                );
-                right.accumulate(negated_matrix(&scaled));
-            }
-            BinaryOp::Rem => {
-                left.accumulate(adjoint.duplicate());
-                let (rows, cols) = left.value().shape();
-                let quotient = Matrix::<E, B>::build(
-                    rows,
-                    cols,
-                    &truncated_quotient(left.value().as_slice(), right.value().as_slice()),
-                );
-                let scaled = matrix_op(adjoint, &quotient, BinaryOp::Mul);
-                right.accumulate(negated_matrix(&scaled));
-            }
-        })
-    }
-
-    /// Elementwise larger of two recorded matrices; see [`VectorVar::maximum`].
-    pub fn maximum(&self, other: &Self) -> Self {
-        self.select(other, true)
-    }
-
-    /// Elementwise smaller of two recorded matrices.
-    pub fn minimum(&self, other: &Self) -> Self {
-        self.select(other, false)
-    }
-
-    fn select(&self, other: &Self, largest: bool) -> Self {
-        self.assert_same_tape(other);
-        let op = if largest { Compare::Max } else { Compare::Min };
-        let value = B::matrix_compare(self.value(), other.value(), op);
-        let (left, right) = (self.node.clone(), other.node.clone());
-        self.record(value, move |adjoint| {
-            let share = B::matrix_compare(left.value(), right.value(), Compare::MaxShare);
-            let complement = B::matrix_broadcast(&share, E::one(), BinaryOp::Sub, true);
-            let (mine, theirs) = if largest {
-                (&share, &complement)
-            } else {
-                (&complement, &share)
-            };
-            left.accumulate(B::matrix_elementwise(adjoint, mine, BinaryOp::Mul));
-            right.accumulate(B::matrix_elementwise(adjoint, theirs, BinaryOp::Mul));
-        })
-    }
-
-    /// Elementwise maximum against a constant.
-    pub fn clamp_min(&self, floor: E) -> Self {
-        self.select_scalar(floor, true)
-    }
-
-    /// Elementwise minimum against a constant.
-    pub fn clamp_max(&self, ceiling: E) -> Self {
-        self.select_scalar(ceiling, false)
-    }
-
-    /// Confine every element to `[floor, ceiling]`.
-    pub fn clamp(&self, floor: E, ceiling: E) -> Self {
-        self.clamp_min(floor).clamp_max(ceiling)
-    }
-
-    /// The rectifier `max(A, 0)`.
-    pub fn relu(&self) -> Self {
-        self.clamp_min(E::zero())
-    }
-
-    /// Elementwise absolute value; see [`VectorVar::abs`].
-    pub fn abs(&self) -> Self {
-        self.maximum(&self.scale(-E::one()))
-    }
-
-    fn select_scalar(&self, scalar: E, largest: bool) -> Self {
-        let op = if largest { Compare::Max } else { Compare::Min };
-        let value = B::matrix_compare_scalar(self.value(), scalar, op, false);
-        let parent = self.node.clone();
-        self.record(value, move |adjoint| {
-            let share = B::matrix_compare_scalar(parent.value(), scalar, Compare::MaxShare, false);
-            let weight = if largest {
-                share
-            } else {
-                B::matrix_broadcast(&share, E::one(), BinaryOp::Sub, true)
-            };
-            parent.accumulate(B::matrix_elementwise(adjoint, &weight, BinaryOp::Mul));
-        })
-    }
-
     /// Sum along each row, one entry per row.
     ///
     /// This is `A·1`, so it reuses the product kernels rather than needing a
@@ -1155,39 +998,6 @@ impl<'t, B: Kernels<E>, E: Real> MatrixVar<'t, B, E> {
         let parent = self.node.clone();
         self.record(value, move |adjoint| {
             parent.accumulate(outer(&Vector::<E, B>::filled(rows, E::one()), adjoint));
-        })
-    }
-
-    /// Apply an analytic function elementwise; see [`VectorVar::analytic`].
-    pub fn analytic(&self, f: Analytic) -> Self {
-        let value = B::matrix_unary(self.value(), f);
-        let parent = self.node.clone();
-        self.record(value, move |adjoint| {
-            let (_, product) = B::matrix_unary_dual(parent.value(), adjoint, f);
-            parent.accumulate(product);
-        })
-    }
-
-    /// Negate every element.
-    pub fn neg(&self) -> Self {
-        self.scale(-E::one())
-    }
-
-    /// Multiply by a constant.
-    pub fn scale(&self, factor: E) -> Self {
-        let value = B::matrix_broadcast(self.value(), factor, BinaryOp::Mul, false);
-        let parent = self.node.clone();
-        self.record(value, move |adjoint| {
-            parent.accumulate(B::matrix_broadcast(adjoint, factor, BinaryOp::Mul, false));
-        })
-    }
-
-    /// Add a constant to every element.
-    pub fn shift(&self, offset: E) -> Self {
-        let value = B::matrix_broadcast(self.value(), offset, BinaryOp::Add, false);
-        let parent = self.node.clone();
-        self.record(value, move |adjoint| {
-            parent.accumulate(adjoint.duplicate());
         })
     }
 
