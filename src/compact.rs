@@ -201,8 +201,8 @@ pub(crate) fn dot<T: Copy + 'static>(a: &[T], b: &[T]) -> Option<T> {
 
 fn dot_f32<C: Compact>(a: &[C], b: &[C]) -> f32 {
     debug_assert_eq!(a.len(), b.len());
-    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
-    if let Some(total) = neon::dot(a, b) {
+    #[cfg(all(feature = "simd", any(target_arch = "aarch64", target_arch = "x86_64")))]
+    if let Some(total) = vector::dot(a, b) {
         return total;
     }
     // Each product of two compact values is exact in `f32`, so this is one
@@ -217,8 +217,8 @@ fn dot_f32<C: Compact>(a: &[C], b: &[C]) -> f32 {
 pub(crate) fn reduce<T: Copy + 'static>(values: &[T], op: Reduce) -> Option<T> {
     dispatch!(T, C => {
         let values = cast::<T, C>(values);
-        #[cfg(all(feature = "simd", target_arch = "aarch64"))]
-        if let Some(total) = neon::reduce(values, op) {
+        #[cfg(all(feature = "simd", any(target_arch = "aarch64", target_arch = "x86_64")))]
+        if let Some(total) = vector::reduce(values, op) {
             return Some(cast_value(C::narrow(total)));
         }
         Some(cast_value(C::narrow(fold_f32(values, op))))
@@ -241,14 +241,19 @@ fn fold_f32<C: Compact>(values: &[C], op: Reduce) -> f32 {
 /// Inclusive prefix sum with an `f32` running total, each output rounded once.
 pub(crate) fn prefix_sum<T: 'static>(values: &[T]) -> Option<Vec<T>> {
     dispatch!(T, C => {
+        const BLOCK: usize = 512;
         let mut running = 0.0f32;
-        let out: Vec<C> = cast::<T, C>(values)
-            .iter()
-            .map(|&x| {
-                running += x.widen();
-                C::narrow(running)
-            })
-            .collect();
+        let mut wide = [0.0f32; BLOCK];
+        let mut out = vec![C::narrow(0.0); values.len()];
+        for (values, out) in cast::<T, C>(values).chunks(BLOCK).zip(out.chunks_mut(BLOCK)) {
+            let wide = &mut wide[..values.len()];
+            widen_into(values, wide);
+            for x in wide.iter_mut() {
+                running += *x;
+                *x = running;
+            }
+            narrow_into(wide, out);
+        }
         Some(cast_vec(out))
     }, otherwise None)
 }
@@ -402,7 +407,7 @@ mod x86 {
 
     use half::f16;
 
-    use super::{BinaryOp, Compact, Compare, same};
+    use super::{BinaryOp, Compact, Compare, Reduce, same};
 
     /// Lanes per vector of widened values.
     const LANES: usize = 8;
@@ -542,6 +547,85 @@ mod x86 {
             unsafe { run(values, out) };
             true
         }
+    }
+
+    // ---- accumulations -----------------------------------------------------------------
+
+    /// `Σ aᵢbᵢ` in `f32`, over four vectors of sums.
+    pub(super) fn dot<C: Compact>(a: &[C], b: &[C]) -> Option<f32> {
+        #[target_feature(enable = "avx2,fma,f16c")]
+        fn run<C: Compact>(a: &[C], b: &[C]) -> f32 {
+            let mut sums = [_mm256_setzero_ps(); 4];
+            let whole = a.len() / (4 * LANES) * (4 * LANES);
+            for (a, b) in a[..whole]
+                .as_chunks::<{ 4 * LANES }>()
+                .0
+                .iter()
+                .zip(b[..whole].as_chunks::<{ 4 * LANES }>().0)
+            {
+                for (k, sum) in sums.iter_mut().enumerate() {
+                    *sum = _mm256_fmadd_ps(load(a, k * LANES), load(b, k * LANES), *sum);
+                }
+            }
+            for i in (whole..a.len()).step_by(LANES) {
+                sums[0] = _mm256_fmadd_ps(load(a, i), load(b, i), sums[0]);
+            }
+            let total = _mm256_add_ps(
+                _mm256_add_ps(sums[0], sums[1]),
+                _mm256_add_ps(sums[2], sums[3]),
+            );
+            lanes(total).into_iter().sum()
+        }
+        assert_eq!(a.len(), b.len(), "dot: lengths differ");
+        // SAFETY: the features were just detected.
+        (supported() && is_x86_feature_detected!("fma")).then(|| unsafe { run(a, b) })
+    }
+
+    /// The `f32` fold of a whole slice, over four vectors of partial results. The
+    /// zeros that pad a short vector would be wrong for `Min` and `Max`, so the
+    /// tail is folded one element at a time.
+    pub(super) fn reduce<C: Compact>(values: &[C], op: Reduce) -> Option<f32> {
+        #[inline]
+        #[target_feature(enable = "avx2,f16c")]
+        fn fold<C: Compact>(
+            values: &[C],
+            op: Reduce,
+            combine: impl Fn(__m256, __m256) -> __m256,
+        ) -> f32 {
+            let mut kept = [_mm256_set1_ps(op.identity::<f32>()); 4];
+            let whole = values.len() / (4 * LANES) * (4 * LANES);
+            for values in values[..whole].as_chunks::<{ 4 * LANES }>().0 {
+                for (k, kept) in kept.iter_mut().enumerate() {
+                    *kept = combine(load(values, k * LANES), *kept);
+                }
+            }
+            let [a, b, c, d] = kept;
+            lanes(combine(combine(d, c), combine(b, a)))
+                .into_iter()
+                .chain(values[whole..].iter().map(|x| x.widen()))
+                .fold(op.identity::<f32>(), |total, x| op.combine(total, x))
+        }
+        #[target_feature(enable = "avx2,f16c")]
+        fn run<C: Compact>(values: &[C], op: Reduce) -> f32 {
+            // `minps` and `maxps` give their second operand beside a NaN, so what
+            // is kept there never becomes one.
+            match op {
+                Reduce::Sum => fold(values, op, |x, kept| _mm256_add_ps(kept, x)),
+                Reduce::Min => fold(values, op, |x, kept| _mm256_min_ps(x, kept)),
+                Reduce::Max => fold(values, op, |x, kept| _mm256_max_ps(x, kept)),
+            }
+        }
+        // SAFETY: the features were just detected.
+        supported().then(|| unsafe { run(values, op) })
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx")]
+    fn lanes(values: __m256) -> [f32; LANES] {
+        let mut lanes = [0.0; LANES];
+        // SAFETY: the array holds eight lanes.
+        unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), values) };
+        lanes
     }
 
     // ---- elementwise -----------------------------------------------------------------

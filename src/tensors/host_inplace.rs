@@ -41,11 +41,10 @@ pub(super) fn zip<T: Coefficient>(
         if simd_dispatch::elementwise_assign(&mut a, b, op) {
             return a;
         }
-        if crate::compact::is_compact::<T>() {
-            let mut out = vec![T::zero(); a.len()];
-            if simd_dispatch::elementwise(&a, b, op, &mut out) {
-                return out;
-            }
+        if crate::compact::is_compact::<T>()
+            && let Some(out) = simd_dispatch::elementwise(&a, b, op)
+        {
+            return out;
         }
     }
     let _ = op;
@@ -67,11 +66,10 @@ pub(super) fn broadcast<T: Coefficient>(
         if simd_dispatch::broadcast_assign(&mut values, scalar, op, scalar_left) {
             return values;
         }
-        if crate::compact::is_compact::<T>() {
-            let mut out = vec![T::zero(); values.len()];
-            if simd_dispatch::broadcast(&values, scalar, op, scalar_left, &mut out) {
-                return out;
-            }
+        if crate::compact::is_compact::<T>()
+            && let Some(out) = simd_dispatch::broadcast(&values, scalar, op, scalar_left)
+        {
+            return out;
         }
     }
     for x in &mut values {
@@ -98,11 +96,10 @@ pub(super) fn compare<T: Coefficient>(
         if simd_dispatch::compare_assign(&mut a, b, op) {
             return a;
         }
-        if crate::compact::is_compact::<T>() {
-            let mut out = vec![T::zero(); a.len()];
-            if simd_dispatch::compare(&a, b, op, &mut out) {
-                return out;
-            }
+        if crate::compact::is_compact::<T>()
+            && let Some(out) = simd_dispatch::compare(&a, b, op)
+        {
+            return out;
         }
     }
     let _ = op;
@@ -126,11 +123,10 @@ pub(super) fn compare_scalar<T: Coefficient>(
         if simd_dispatch::compare_scalar_assign(&mut values, scalar, op, scalar_left) {
             return values;
         }
-        if crate::compact::is_compact::<T>() {
-            let mut out = vec![T::zero(); values.len()];
-            if simd_dispatch::compare_scalar(&values, scalar, op, scalar_left, &mut out) {
-                return out;
-            }
+        if crate::compact::is_compact::<T>()
+            && let Some(out) = simd_dispatch::compare_scalar(&values, scalar, op, scalar_left)
+        {
+            return out;
         }
     }
     let _ = op;
@@ -156,11 +152,10 @@ pub(super) fn clamp<T: Coefficient>(
         if simd_dispatch::clamp_assign(&mut values, low, high) {
             return values;
         }
-        if crate::compact::is_compact::<T>() {
-            let mut out = vec![T::zero(); values.len()];
-            if simd_dispatch::clamp(&values, low, high, &mut out) {
-                return out;
-            }
+        if crate::compact::is_compact::<T>()
+            && let Some(out) = simd_dispatch::clamp(&values, low, high)
+        {
+            return out;
         }
     }
     let _ = (low, high);

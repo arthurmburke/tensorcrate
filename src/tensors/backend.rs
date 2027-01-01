@@ -265,12 +265,16 @@ pub(crate) fn check_strided(
 }
 
 /// [`Backend::strided_copy`] over a slice.
-pub(crate) fn strided_copy_slice<T: Copy>(
+pub(crate) fn strided_copy_slice<T: Copy + 'static>(
     values: &[T],
     shape: &[usize],
     from: Strided<'_>,
 ) -> Vec<T> {
     let count = check_strided(values.len(), shape, from, "strided copy");
+    #[cfg(all(feature = "simd", any(target_arch = "aarch64", target_arch = "x86_64")))]
+    if let Some(out) = turned_copy(values, shape, from, count) {
+        return out;
+    }
     let mut out = Vec::with_capacity(count);
     // The output is row-major, so the walk's order is the order to write in.
     for_each_run(
@@ -284,6 +288,48 @@ pub(crate) fn strided_copy_slice<T: Copy>(
         },
     );
     out
+}
+
+/// [`strided_copy_slice`] of a layout whose last axis steps through storage
+/// while another walks it in order, such as a transpose: a transposed matrix for
+/// each index of the other axes. `None` for any other layout, or element type.
+#[cfg(all(feature = "simd", any(target_arch = "aarch64", target_arch = "x86_64")))]
+pub(super) fn turned_copy<T: Copy + 'static>(
+    values: &[T],
+    shape: &[usize],
+    from: Strided<'_>,
+    count: usize,
+) -> Option<Vec<T>> {
+    let last = shape.len().checked_sub(1)?;
+    let (cols, step) = (shape[last], from.strides[last]);
+    let axis = (0..last).find(|&axis| from.strides[axis] == 1 && shape[axis] >= 4)?;
+    if !crate::parallel::plain_float::<T>() || count == 0 || cols < 4 || step < 2 {
+        return None;
+    }
+    let to = super::layout::contiguous_strides(shape);
+    // The walk over the other axes: these two stay at their first index.
+    let mut others = shape.to_vec();
+    (others[last], others[axis]) = (1, 1);
+    let mut out = vec![values[from.offset]; count];
+    let mut ran = true;
+    for_each_run(
+        &others,
+        [from.offset, 0],
+        [from.strides, &to],
+        |[start, target], len, [from_step, to_step]| {
+            for k in 0..len {
+                ran = ran
+                    && super::simd_dispatch::transpose(
+                        &values[start + k * from_step..],
+                        (cols, shape[axis]),
+                        step,
+                        &mut out[target + k * to_step..],
+                        to[axis],
+                    );
+            }
+        },
+    );
+    ran.then_some(out)
 }
 
 /// [`Backend::strided_write`] over slices.

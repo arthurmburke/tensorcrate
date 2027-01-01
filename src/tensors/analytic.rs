@@ -409,7 +409,9 @@ where
     if let Some(fast) = fast_power(values, exponent) {
         return fast;
     }
-    values.iter().map(|&value| value.power(exponent)).collect()
+    /// Elements per thread: a `powf` costs several nanoseconds.
+    const GRAIN: usize = 4 * 1024;
+    crate::parallel::map(values, GRAIN, |&value| value.power(exponent))
 }
 
 /// The exponents that reduce to a single arithmetic operation.

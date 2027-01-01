@@ -425,11 +425,8 @@ impl<T: Coefficient> Vector<T, Host> {
     #[doc(hidden)]
     pub fn broadcast_right(&self, scalar: T, op: BinaryOp) -> Self {
         #[cfg(all(feature = "simd", any(target_arch = "aarch64", target_arch = "x86_64")))]
-        {
-            let mut out = vec![T::zero(); self.len];
-            if simd_dispatch::broadcast(&self.data, scalar, op, false, &mut out) {
-                return Vector::new(out);
-            }
+        if let Some(out) = simd_dispatch::broadcast(&self.data, scalar, op, false) {
+            return Vector::new(out);
         }
         self.map(|&value| match op {
             BinaryOp::Add => value + scalar,
@@ -444,11 +441,8 @@ impl<T: Coefficient> Vector<T, Host> {
     #[doc(hidden)]
     pub fn broadcast_left(&self, scalar: T, op: BinaryOp) -> Self {
         #[cfg(all(feature = "simd", any(target_arch = "aarch64", target_arch = "x86_64")))]
-        {
-            let mut out = vec![T::zero(); self.len];
-            if simd_dispatch::broadcast(&self.data, scalar, op, true, &mut out) {
-                return Vector::new(out);
-            }
+        if let Some(out) = simd_dispatch::broadcast(&self.data, scalar, op, true) {
+            return Vector::new(out);
         }
         self.map(|&value| match op {
             BinaryOp::Add => scalar + value,
@@ -580,10 +574,10 @@ impl<T: Coefficient> Vector<T, Host> {
             return Vector::new(out);
         }
         let mut running = T::zero();
-        let mut out = Vec::with_capacity(self.len);
-        for &value in &self.data {
-            running = running + value;
-            out.push(running);
+        let mut out = self.data.clone();
+        for value in &mut out {
+            running = running + *value;
+            *value = running;
         }
         Vector::new(out)
     }
@@ -642,11 +636,8 @@ impl<T: Coefficient + PartialOrd> Vector<T, Host> {
     pub fn clamp(&self, low: T, high: T) -> Self {
         assert_ordered_bounds(&low, &high);
         #[cfg(all(feature = "simd", any(target_arch = "aarch64", target_arch = "x86_64")))]
-        {
-            let mut out = vec![T::zero(); self.len];
-            if simd_dispatch::clamp(&self.data, low, high, &mut out) {
-                return Vector::new(out);
-            }
+        if let Some(out) = simd_dispatch::clamp(&self.data, low, high) {
+            return Vector::new(out);
         }
         self.map(|&value| ordered_min(ordered_max(value, low), high))
     }
@@ -733,11 +724,8 @@ impl<T: Coefficient + PartialOrd> Vector<T, Host> {
 
     fn pairwise(&self, other: &Self, op: Compare, scalar: fn(T, T) -> T) -> Self {
         #[cfg(all(feature = "simd", any(target_arch = "aarch64", target_arch = "x86_64")))]
-        {
-            let mut out = vec![T::zero(); self.len];
-            if simd_dispatch::compare(&self.data, &other.data, op, &mut out) {
-                return Vector::new(out);
-            }
+        if let Some(out) = simd_dispatch::compare(&self.data, &other.data, op) {
+            return Vector::new(out);
         }
         let _ = op;
         Vector::new(
@@ -751,11 +739,8 @@ impl<T: Coefficient + PartialOrd> Vector<T, Host> {
 
     fn against_scalar(&self, value: T, op: Compare, scalar: fn(T, T) -> T) -> Self {
         #[cfg(all(feature = "simd", any(target_arch = "aarch64", target_arch = "x86_64")))]
-        {
-            let mut out = vec![T::zero(); self.len];
-            if simd_dispatch::compare_scalar(&self.data, value, op, false, &mut out) {
-                return Vector::new(out);
-            }
+        if let Some(out) = simd_dispatch::compare_scalar(&self.data, value, op, false) {
+            return Vector::new(out);
         }
         let _ = op;
         self.map(|&element| scalar(element, value))
@@ -788,11 +773,8 @@ impl<T: Real> Vector<T, Host> {
     pub fn compare(&self, other: &Self, op: Compare) -> Self {
         assert_same_len(self.len, other.len, "compare");
         #[cfg(all(feature = "simd", any(target_arch = "aarch64", target_arch = "x86_64")))]
-        {
-            let mut out = vec![T::zero(); self.len];
-            if simd_dispatch::compare(&self.data, &other.data, op, &mut out) {
-                return Vector::new(out);
-            }
+        if let Some(out) = simd_dispatch::compare(&self.data, &other.data, op) {
+            return Vector::new(out);
         }
         Vector::new(
             self.data
@@ -807,11 +789,8 @@ impl<T: Real> Vector<T, Host> {
     /// the left, which matters for every op but `Min` and `Max`.
     pub fn compare_scalar(&self, scalar: T, op: Compare, scalar_left: bool) -> Self {
         #[cfg(all(feature = "simd", any(target_arch = "aarch64", target_arch = "x86_64")))]
-        {
-            let mut out = vec![T::zero(); self.len];
-            if simd_dispatch::compare_scalar(&self.data, scalar, op, scalar_left, &mut out) {
-                return Vector::new(out);
-            }
+        if let Some(out) = simd_dispatch::compare_scalar(&self.data, scalar, op, scalar_left) {
+            return Vector::new(out);
         }
         self.map(|&value| {
             if scalar_left {
@@ -872,8 +851,13 @@ impl<T: Real> Vector<T, Host> {
     /// The comparator is [`f32::total_cmp`], so `−0.0` precedes `+0.0` and NaNs
     /// sort to the ends by sign instead of landing wherever the partial order
     /// left them. That is the same order the GPU sort produces.
+    ///
+    /// On the host, 512 or more plain floats use a radix sort, which allocates a
+    /// second buffer of the same size.
     pub fn sort(&mut self, order: SortOrder) {
-        self.data.sort_unstable_by(order.comparator());
+        if !super::radix::sort(&mut self.data, order) {
+            self.data.sort_unstable_by(order.comparator());
+        }
     }
 
     /// [`sort`](Vector::sort) into a new vector.
@@ -910,11 +894,8 @@ impl<T: Coefficient> Vector<T, Host> {
         assert_same_len(self.len, rhs.len, op.name());
 
         #[cfg(all(feature = "simd", any(target_arch = "aarch64", target_arch = "x86_64")))]
-        {
-            let mut out = vec![T::zero(); self.len];
-            if simd_dispatch::elementwise(&self.data, &rhs.data, op, &mut out) {
-                return Vector::new(out);
-            }
+        if let Some(out) = simd_dispatch::elementwise(&self.data, &rhs.data, op) {
+            return Vector::new(out);
         }
 
         Vector::new(

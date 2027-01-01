@@ -477,10 +477,10 @@ pub(super) fn single_operation<T: Real>(
             };
             match *operation {
                 Instr::Binary { op, a, b, .. } if (a, b) == (x, c) || (a, b) == (c, x) => {
-                    direct::broadcast(values, value, op, a == c, out)
+                    direct::broadcast_into(values, value, op, a == c, out)
                 }
                 Instr::Cmp { op, a, b, .. } if (a, b) == (x, c) || (a, b) == (c, x) => {
-                    direct::compare_scalar(values, value, op, a == c, out)
+                    direct::compare_scalar_into(values, value, op, a == c, out)
                 }
                 _ => false,
             }
@@ -504,13 +504,17 @@ pub(super) fn single_operation<T: Real>(
             };
             match *operation {
                 Instr::Binary { op, a, b, .. } if (a, b) == (x, y) => {
-                    direct::elementwise(xs, ys, op, out)
+                    direct::elementwise_into(xs, ys, op, out)
                 }
                 Instr::Binary { op, a, b, .. } if (a, b) == (y, x) => {
-                    direct::elementwise(ys, xs, op, out)
+                    direct::elementwise_into(ys, xs, op, out)
                 }
-                Instr::Cmp { op, a, b, .. } if (a, b) == (x, y) => direct::compare(xs, ys, op, out),
-                Instr::Cmp { op, a, b, .. } if (a, b) == (y, x) => direct::compare(ys, xs, op, out),
+                Instr::Cmp { op, a, b, .. } if (a, b) == (x, y) => {
+                    direct::compare_into(xs, ys, op, out)
+                }
+                Instr::Cmp { op, a, b, .. } if (a, b) == (y, x) => {
+                    direct::compare_into(ys, xs, op, out)
+                }
                 _ => false,
             }
         }

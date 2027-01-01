@@ -881,7 +881,7 @@ operations select NEON on AArch64 or AVX2/FMA with an SSE2 fallback on x86-64. S
 unsupported operations use the ordinary scalar implementation automatically. SIMD is an execution
 tier of `Host`, not a separate storage type. On macOS, Host `f32` and `f64` matrix products at the
 existing 512 multiply-accumulate dispatch threshold use Accelerate SGEMM or DGEMM before the SIMD
-path is considered.
+path is considered. See the [performance notes](docs/host-performance.md).
 
 Long host operations are split across the CPU's cores: elementwise arithmetic and comparisons,
 the analytic functions, transposes, fused programs and the kernels `math!` fuses. A pool of worker

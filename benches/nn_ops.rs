@@ -1617,9 +1617,141 @@ fn main() {
     solver_efficiency(&mut bench);
     small_geometry(&mut bench);
     primitives(&mut bench);
+    host_paths(&mut bench);
 
     if bench.cases == 0 {
         println!("\nno case matches {:?}", bench.cfg.filters);
+    }
+}
+
+/// The host's own kernels outside matrix products and fusion. Results are checked
+/// by `tests/host_paths.rs`.
+fn host_paths(bench: &mut Bench) {
+    use half::bf16;
+    use tensorcrate::numbers::Real;
+    use tensorcrate::statistics::{Correction, Distribution};
+    use tensorcrate::tensors::{CsrMatrix, MatVec, Reduce, SortOrder, Tensor};
+    const G: &str = "host";
+    const N: Drain = Drain::None;
+
+    fn compact_rows<T: Real>(case: &mut Case, name: &str, len: usize)
+    where
+        Host: Kernels<T>,
+    {
+        let x = Vector::<T>::new(
+            values(len, 1)
+                .iter()
+                .map(|&x| T::from_f64(f64::from(x)))
+                .collect::<Vec<_>>(),
+        );
+        case.row(&format!("{name} dot"), N, || x.dot(&x));
+        case.row(&format!("{name} sum"), N, || x.sum());
+        case.row(&format!("{name} max"), N, || x.reduce(Reduce::Max));
+        case.row(&format!("{name} prefix sum"), N, || x.prefix_sum());
+    }
+
+    for (n, window) in bench.cfg.pick(&[(256, 3), (256, 7), (1024, 3)]) {
+        let title = format!("correlation {n}×{n} by {window}×{window}");
+        let Some(mut case) = bench.case(G, &title, Work::Elements(n * n)) else {
+            continue;
+        };
+        let (x, w) = (matrix::<Host>(n, n, 1), matrix::<Host>(window, window, 2));
+        let y = <Host as Kernels>::correlate(&x, &w, false);
+        case.row("correlate", N, || {
+            <Host as Kernels>::correlate(&x, &w, false)
+        });
+        case.row("input gradient", N, || {
+            <Host as Kernels>::correlate_input_gradient(&y, &w, false)
+        });
+        case.row("window gradient", N, || {
+            <Host as Kernels>::correlate(&x, &y, false)
+        });
+    }
+
+    for n in bench.cfg.pick(&[64, 256, 1024, 2048]) {
+        let title = format!("matrix {n}×{n}");
+        let Some(mut case) = bench.case(G, &title, Work::Elements(n * n)) else {
+            continue;
+        };
+        let (a, x) = (matrix::<Host>(n, n, 1), vector::<Host>(n, 2));
+        case.row("transpose", N, || a.transpose());
+        case.row("matvec", N, || a.matvec(&x));
+        case.row("vecmat", N, || x.vecmat(&a));
+    }
+
+    for n in bench.cfg.pick(&[64, 1_000, 1_024, 65_536]) {
+        let title = format!("fft, n={n}");
+        let Some(mut case) = bench.case(G, &title, Work::Elements(n)) else {
+            continue;
+        };
+        let x = vector::<Host>(n, 1);
+        let wide = Vector::<f64>::new(x.data().iter().map(|&x| x.into()).collect::<Vec<_>>());
+        case.row("f32", N, || x.fft());
+        case.row("f64", N, || wide.fft());
+    }
+
+    for n in bench.cfg.pick(&[1_024, 65_536, 1 << 20]) {
+        let title = format!("vector, n={n}");
+        let Some(mut case) = bench.case(G, &title, Work::Elements(n)) else {
+            continue;
+        };
+        let x = vector::<Host>(n, 1);
+        let normal = Distribution::Normal {
+            mean: 0.1,
+            stddev: 0.7,
+        };
+        case.row("add", N, || &x + &x);
+        case.row("max", N, || x.reduce(Reduce::Max));
+        case.row("max scalar", N, || x.max_scalar(0.0));
+        case.row("prefix sum", N, || x.prefix_sum());
+        case.row("sort", N, || x.sorted(SortOrder::Ascending));
+        case.row("normal cdf", N, || x.cdf(&normal));
+        case.row("power", N, || x.pow(2.5));
+        for op in [Analytic::Exp, Analytic::Sin, Analytic::Tanh] {
+            case.row(&format!("{op:?}"), N, || x.analytic(op));
+        }
+        case.row("Tanh with tangent", N, || {
+            <Host as Kernels>::vector_unary_dual(&x, &x, Analytic::Tanh)
+        });
+        compact_rows::<f16>(&mut case, "f16", n);
+        compact_rows::<bf16>(&mut case, "bf16", n);
+    }
+
+    for (a, b, c) in bench.cfg.pick(&[(64, 32, 32), (64, 128, 128)]) {
+        let title = format!("tensor {a}×{b}×{c}");
+        let Some(mut case) = bench.case(G, &title, Work::Elements(a * b * c)) else {
+            continue;
+        };
+        let t = Tensor::<f32, Host>::from_vector(&[a, b, c], vector(a * b * c, 1));
+        case.row("sum last axis", N, || t.sum_axes(2, false));
+        case.row("sum first axis", N, || t.sum_axes(0, false));
+        case.row("sum every axis", N, || t.sum_axes(.., false));
+        case.row("max last axis", N, || t.max_axes(2, false));
+        case.row("variance last axis", N, || {
+            t.var_axes(2, Correction::Sample, false)
+        });
+        case.row("argmax last axis", N, || t.argmax(2, false));
+        case.row("argmax first axis", N, || t.argmax(0, false));
+        case.row("permute 0,2,1", N, || t.permute(&[0, 2, 1]).contiguous());
+        case.row("permute 2,0,1", N, || t.permute(&[2, 0, 1]).contiguous());
+        case.row("add permuted", N, || {
+            t.permute(&[0, 2, 1])
+                .elementwise(t.permute(&[0, 2, 1]), BinaryOp::Add)
+        });
+    }
+
+    for rows in bench.cfg.pick(&[2_000, 20_000]) {
+        let per_row = 8;
+        let title = format!("sparse matvec, {rows} rows");
+        let Some(mut case) = bench.case(G, &title, Work::Elements(rows * per_row)) else {
+            continue;
+        };
+        let entries: Vec<(usize, usize, f32)> = (0..rows)
+            .flat_map(|row| (0..per_row).map(move |k| (row, (row + k * k * 7) % rows, k as f32)))
+            .collect();
+        let csr = CsrMatrix::<f32>::from_triplets(rows, rows, entries);
+        let x = vector::<Host>(rows, 1);
+        case.row("csr", N, || MatVec::matvec(&csr, &x));
     }
 }
 

@@ -55,6 +55,55 @@ fn available() -> usize {
     *AVAILABLE.get_or_init(|| std::thread::available_parallelism().map_or(1, usize::from))
 }
 
+/// Run `work`, compiled for AVX2 where the CPU has it, so that a plain loop in it
+/// vectorizes eight `f32`s wide rather than four. The results are the same:
+/// Rust never contracts or reorders floating-point arithmetic.
+///
+/// `work` must be a closure of its own, inlined here, for the wider instructions
+/// to reach it.
+#[inline(always)]
+pub(crate) fn wide<R>(work: impl FnOnce() -> R) -> R {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        #[target_feature(enable = "avx2")]
+        fn run<R>(work: impl FnOnce() -> R) -> R {
+            work()
+        }
+        // SAFETY: AVX2 was just detected.
+        return unsafe { run(work) };
+    }
+    work()
+}
+
+/// `f` of every element, on several threads when both types are plain floats
+/// and each thread gets at least `grain` elements. `f` must be a pure function
+/// of its argument and of plain values it captures.
+pub(crate) fn map<T: 'static, U: 'static>(
+    values: &[T],
+    grain: usize,
+    f: impl Fn(&T) -> U,
+) -> Vec<U> {
+    if values.len() < 2 * grain || !plain_float::<T>() || !plain_float::<U>() {
+        return values.iter().map(f).collect();
+    }
+    let mut out = Vec::with_capacity(values.len());
+    // SAFETY: both types are plain floats, and `f` captures only plain values.
+    unsafe {
+        for_slices_unchecked(
+            &mut out.spare_capacity_mut()[..values.len()],
+            grain,
+            |start, window| {
+                for (slot, value) in window.iter_mut().zip(&values[start..]) {
+                    slot.write(f(value));
+                }
+            },
+        );
+        // Every element was written.
+        out.set_len(values.len());
+    }
+    out
+}
+
 /// Whether `T` is one of the plain floats — `f32`, `f64`, `f16`, `bf16` —
 /// which threads may share, so that a generic kernel knows it may split.
 pub(crate) fn plain_float<T: 'static>() -> bool {

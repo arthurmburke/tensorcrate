@@ -74,7 +74,6 @@ mod contract {
 /// per operation with the choice folded away, rather than deciding which
 /// operation it is again for every vector. `Rem` is not here: it has no vector
 /// form, and the kernels handle it before they specialize.
-#[cfg(target_arch = "aarch64")]
 macro_rules! specialize_binary {
     ($op:expr, $name:ident => $body:expr) => {
         match $op {
@@ -100,7 +99,6 @@ macro_rules! specialize_binary {
 }
 
 /// The same for the comparisons.
-#[cfg(target_arch = "aarch64")]
 macro_rules! specialize_compare {
     ($op:expr, $name:ident => $body:expr) => {
         match $op {
@@ -346,6 +344,19 @@ macro_rules! neon_kernels {
                     BinaryOp::Mul => a * b,
                     BinaryOp::Div => a / b,
                     BinaryOp::Rem => a % b,
+                }
+            }
+
+            /// `put(row, a[row]·b)` for every row of `a`, each as [`dot`] gives it.
+            #[inline]
+            pub fn dot_rows(a: &[$t], b: &[$t], rows: usize, mut put: impl FnMut(usize, $t)) {
+                assert_eq!(
+                    rows.checked_mul(b.len()),
+                    Some(a.len()),
+                    "simd::dot_rows: matrix length"
+                );
+                for row in 0..rows {
+                    put(row, dot(&a[row * b.len()..(row + 1) * b.len()], b));
                 }
             }
 
@@ -1067,4 +1078,4 @@ pub mod fft_f32 {
 #[path = "simd_x86.rs"]
 mod x86;
 #[cfg(target_arch = "x86_64")]
-pub use x86::{f32k, f64k, fft_f32, transpose_f32};
+pub use x86::{f32k, f64k, fft_f32, fft_f64, transpose, transpose_f32};

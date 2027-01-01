@@ -108,6 +108,7 @@ mod matrix;
 pub mod operator;
 mod ops;
 mod order;
+mod radix;
 mod reduction;
 mod shape;
 mod sparse;
