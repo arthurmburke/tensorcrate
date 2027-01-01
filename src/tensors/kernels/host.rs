@@ -8,6 +8,8 @@ use crate::counters;
 use crate::numbers::Real;
 use crate::statistics::Distribution;
 use crate::tensors::fused::{Fresh, Place, Program, Sink, Source, Space};
+#[cfg(all(feature = "simd", any(target_arch = "aarch64", target_arch = "x86_64")))]
+use crate::tensors::simd_dispatch;
 use crate::tensors::{Host, Matrix, TensorView, Vector, fused, strided};
 
 /// Every operation here already exists as an inherent method or an operator on
@@ -176,12 +178,8 @@ impl<T: Real> Kernels<T> for Host {
         counters::elementwise_of::<T>(input.rows() * input.cols(), 1);
         let (rows, cols) = input.shape();
         let values = input.data();
-        let mut out = Vec::with_capacity(rows * cols);
-        for row in 0..rows {
-            for col in 0..cols {
-                out.push(values[(rows - 1 - row) * cols + cols - 1 - col]);
-            }
-        }
+        // Both axes reversed is the whole buffer reversed.
+        let out: Vec<T> = values.iter().rev().copied().collect();
         Matrix::from_flat(rows, cols, out)
     }
 
@@ -227,19 +225,10 @@ impl<T: Real> Kernels<T> for Host {
         let (padded_rows, padded_cols) = (rows + 2 * pad_rows, cols + 2 * pad_cols);
         let values = input.data();
 
-        let mut out = Vec::with_capacity(padded_rows * padded_cols);
-        for row in 0..padded_rows {
-            for col in 0..padded_cols {
-                let inside = row >= pad_rows
-                    && row < pad_rows + rows
-                    && col >= pad_cols
-                    && col < pad_cols + cols;
-                out.push(if inside {
-                    values[(row - pad_rows) * cols + col - pad_cols]
-                } else {
-                    T::zero()
-                });
-            }
+        let mut out = vec![T::zero(); padded_rows * padded_cols];
+        for row in 0..rows {
+            let start = (row + pad_rows) * padded_cols + pad_cols;
+            out[start..start + cols].copy_from_slice(&values[row * cols..(row + 1) * cols]);
         }
         Matrix::from_flat(padded_rows, padded_cols, out)
     }
@@ -383,14 +372,21 @@ fn unary_values<T: Real>(values: &[T], f: Analytic) -> Vec<T> {
 
 /// `f` of every element, and its derivative times the matching tangent.
 fn unary_dual_values<T: Real>(values: &[T], tangents: &[T], f: Analytic) -> (Vec<T>, Vec<T>) {
-    let derivatives = values
-        .iter()
-        .zip(tangents)
-        .map(|(&x, &d)| f.derivative(x) * d)
-        .collect();
+    let mut derivatives = vec![T::zero(); values.len()];
+    crate::vmath::tangents_parallel(f, values, tangents, &mut derivatives);
     let mut out = vec![T::zero(); values.len()];
     crate::vmath::unary_parallel(f, values, &mut out);
     (out, derivatives)
+}
+
+/// The taps in the order a correlation visits them: backwards when flipped.
+#[cfg(all(feature = "simd", any(target_arch = "aarch64", target_arch = "x86_64")))]
+fn visited<T: Real>(taps: &[T], flip: bool) -> std::borrow::Cow<'_, [T]> {
+    if flip {
+        taps.iter().rev().copied().collect()
+    } else {
+        taps.into()
+    }
 }
 
 /// The values of a valid correlation; the host kernel without its bookkeeping.
@@ -403,6 +399,20 @@ fn correlate_values<T: Real>(
     let (window_rows, window_cols) = window.shape();
     let (out_rows, out_cols) = correlation_shape(input.shape(), window.shape());
     let (values, taps) = (input.data(), window.data());
+
+    #[cfg(all(feature = "simd", any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let shapes = simd_dispatch::Correlation {
+            input: input.shape(),
+            window: window.shape(),
+            reverse: false,
+            output: (out_rows, out_cols),
+        };
+        let mut out = vec![T::zero(); out_rows * out_cols];
+        if simd_dispatch::correlate(values, &visited(taps, flip), shapes, &mut out) {
+            return Matrix::from_flat(out_rows, out_cols, out);
+        }
+    }
 
     let mut out = Vec::with_capacity(out_rows * out_cols);
     for row in 0..out_rows {
@@ -440,6 +450,20 @@ fn correlate_input_gradient_values<T: Real>(
     let (window_rows, window_cols) = window.shape();
     let (rows, cols) = (out_rows + window_rows - 1, out_cols + window_cols - 1);
     let (upstream, taps) = (adjoint.data(), window.data());
+
+    #[cfg(all(feature = "simd", any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let shapes = simd_dispatch::Correlation {
+            input: adjoint.shape(),
+            window: window.shape(),
+            reverse: true,
+            output: (rows, cols),
+        };
+        let mut out = vec![T::zero(); rows * cols];
+        if simd_dispatch::correlate(upstream, &visited(taps, forward_flip), shapes, &mut out) {
+            return Matrix::from_flat(rows, cols, out);
+        }
+    }
 
     let mut out = Vec::with_capacity(rows * cols);
     for row in 0..rows {

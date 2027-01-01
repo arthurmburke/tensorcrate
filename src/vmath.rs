@@ -65,6 +65,14 @@ fn scale(p: f32, n: i32) -> f32 {
     p * pow2(half) * pow2(n - half)
 }
 
+/// `a` where `c` holds and `b` elsewhere, both computed: the choice as bit
+/// arithmetic, which costs less than a vector blend on many x86-64 cores.
+#[inline(always)]
+fn select(c: bool, a: f32, b: f32) -> f32 {
+    let mask = u32::from(c).wrapping_neg();
+    f32::from_bits((a.to_bits() & mask) | (b.to_bits() & !mask))
+}
+
 // ---- exp ---------------------------------------------------------------------------
 
 const LOG2_E: f32 = std::f32::consts::LOG2_E;
@@ -93,14 +101,17 @@ fn exp_parts(x: f32) -> (f32, i32) {
 
 #[inline(always)]
 fn clamp_exp(x: f32) -> f32 {
-    x.clamp(-104.0, 90.0)
+    // As `clamp`, with the comparisons that compile to one `max` and one `min`
+    // and keep a NaN.
+    let x = if x < -104.0 { -104.0 } else { x };
+    if x > 90.0 { 90.0 } else { x }
 }
 
 #[inline(always)]
 pub(crate) fn exp(x: f32) -> f32 {
+    // A NaN goes through the arithmetic and stays one.
     let (p, n) = exp_parts(clamp_exp(x));
-    let y = scale(p, n);
-    if x.is_nan() { x } else { y }
+    scale(p, n)
 }
 
 // ---- ln ----------------------------------------------------------------------------
@@ -157,7 +168,7 @@ fn sincos_core(x: f32) -> (f32, f32, i32) {
     let r = (-k).mul_add(PIO2_2, r);
     let r = (-k).mul_add(PIO2_3, r);
     // With k = 0 the steps only add zeros, which can flip the sign of a zero.
-    let r = if k == 0.0 { x } else { r };
+    let r = select(k == 0.0, x, r);
     let z = r * r;
     // Taylor series; |r| ≤ π/4 bounds the omitted terms by 0.05 ulp.
     let s = 1.0 / 362_880.0f32;
@@ -165,7 +176,7 @@ fn sincos_core(x: f32) -> (f32, f32, i32) {
     let s = s.mul_add(z, 1.0 / 120.0);
     let s = s.mul_add(z, -1.0 / 6.0);
     // `r` itself where it is zero, which keeps the sign of a zero.
-    let sin = if r == 0.0 { r } else { (r * z).mul_add(s, r) };
+    let sin = select(r == 0.0, r, (r * z).mul_add(s, r));
     let c = -1.0 / 3_628_800.0f32;
     let c = c.mul_add(z, 1.0 / 40_320.0);
     let c = c.mul_add(z, -1.0 / 720.0);
@@ -175,18 +186,22 @@ fn sincos_core(x: f32) -> (f32, f32, i32) {
     (sin, cos, q & 3)
 }
 
+/// `-v` when the second bit, the only one that may be set, of `two` is.
+#[inline(always)]
+fn negate_if(two: i32, v: f32) -> f32 {
+    f32::from_bits(v.to_bits() ^ ((two as u32) << 30))
+}
+
 #[inline(always)]
 fn sin_core(x: f32) -> f32 {
     let (s, c, q) = sincos_core(x);
-    let v = if q & 1 == 0 { s } else { c };
-    if q & 2 == 0 { v } else { -v }
+    negate_if(q & 2, select(q & 1 == 0, s, c))
 }
 
 #[inline(always)]
 fn cos_core(x: f32) -> f32 {
     let (s, c, q) = sincos_core(x);
-    let v = if q & 1 == 0 { c } else { s };
-    if (q + 1) & 2 == 0 { v } else { -v }
+    negate_if((q + 1) & 2, select(q & 1 == 0, c, s))
 }
 
 #[inline(always)]
@@ -195,7 +210,7 @@ fn tan_core(x: f32) -> f32 {
     let r = (-k).mul_add(PIO2_1, x);
     let r = (-k).mul_add(PIO2_2, r);
     let r = (-k).mul_add(PIO2_3, r);
-    let r = if k == 0.0 { x } else { r };
+    let r = select(k == 0.0, x, r);
     // Cephes' tanf polynomial on |r| ≤ π/4; an odd quadrant is −1/tan r.
     let z = r * r;
     let p = 9.385_402e-3f32;
@@ -204,8 +219,8 @@ fn tan_core(x: f32) -> f32 {
     let p = p.mul_add(z, 5.341_128e-2);
     let p = p.mul_add(z, 1.333_88e-1);
     let p = p.mul_add(z, 3.333_315_7e-1);
-    let t = if r == 0.0 { r } else { (r * z).mul_add(p, r) };
-    if q & 1 == 0 { t } else { -1.0 / t }
+    let t = select(r == 0.0, r, (r * z).mul_add(p, r));
+    select(q & 1 == 0, t, -1.0 / t)
 }
 
 fn in_trig_range(x: f32) -> bool {
@@ -288,7 +303,7 @@ fn asin_small(a: f32) -> f32 {
     let p = p.mul_add(z, 4.547_002_6e-2);
     let p = p.mul_add(z, 7.495_300_3e-2);
     let p = p.mul_add(z, 1.666_675_2e-1);
-    if a == 0.0 { a } else { (a * z).mul_add(p, a) }
+    select(a == 0.0, a, (a * z).mul_add(p, a))
 }
 
 #[inline(always)]
@@ -297,11 +312,11 @@ pub(crate) fn arcsin(x: f32) -> f32 {
     // Above ½, asin a = π/2 − 2·asin √((1 − a)/2).
     let large = a > 0.5;
     let w = (0.5 * (1.0 - a)).sqrt();
-    let y = if large {
-        FRAC_PI_2 - (2.0 * asin_small(w) - PIO2_2)
-    } else {
-        asin_small(a)
-    };
+    let y = select(
+        large,
+        FRAC_PI_2 - (2.0 * asin_small(w) - PIO2_2),
+        asin_small(a),
+    );
     let y = y.copysign(x);
     if a > 1.0 || x.is_nan() { f32::NAN } else { y }
 }
@@ -344,13 +359,7 @@ pub(crate) fn sinh(x: f32) -> f32 {
     let moderate = (e - 1.0 / e) * 0.5;
     let (p, n) = exp_parts(clamp_exp(a));
     let huge = scale(p, n - 1);
-    let y = if a < 1.0 {
-        series
-    } else if a < HUGE {
-        moderate
-    } else {
-        huge
-    };
+    let y = select(a < 1.0, series, select(a < HUGE, moderate, huge));
     let y = y.copysign(x);
     if x.is_nan() { x } else { y }
 }
@@ -362,7 +371,7 @@ pub(crate) fn cosh(x: f32) -> f32 {
     let moderate = (e + 1.0 / e) * 0.5;
     let (p, n) = exp_parts(clamp_exp(a));
     let huge = scale(p, n - 1);
-    let y = if a < HUGE { moderate } else { huge };
+    let y = select(a < HUGE, moderate, huge);
     if x.is_nan() { x } else { y }
 }
 
@@ -378,7 +387,7 @@ pub(crate) fn tanh(x: f32) -> f32 {
     let p = p.mul_add(z, -3.333_328_2e-1);
     let small = (a * z).mul_add(p, a);
     let large = 1.0 - 2.0 / (exp(2.0 * a) + 1.0);
-    let y = if a < 0.625 { small } else { large };
+    let y = select(a < 0.625, small, large);
     let y = y.copysign(x);
     if x.is_nan() { x } else { y }
 }
@@ -559,6 +568,89 @@ pub(crate) fn unary_parallel<T: Real>(op: Analytic, values: &[T], out: &mut [T])
     unsafe {
         crate::parallel::for_slices_unchecked(out, PARALLEL_GRAIN, |start, window| {
             unary_slice(op, &values[start..start + window.len()], window);
+        });
+    }
+}
+
+/// `out[i] = op.derivative(values[i]) * tangents[i]`, bit for bit: the functions
+/// a derivative is made of are evaluated a block at a time, and its arithmetic
+/// follows in the same order.
+fn tangents_slice<T: Real>(op: Analytic, values: &[T], tangents: &[T], out: &mut [T]) {
+    const BLOCK: usize = 512;
+    let one = T::one();
+    let (mut first, mut second) = ([T::zero(); BLOCK], [T::zero(); BLOCK]);
+    for ((values, tangents), out) in values
+        .chunks(BLOCK)
+        .zip(tangents.chunks(BLOCK))
+        .zip(out.chunks_mut(BLOCK))
+    {
+        let (first, second) = (&mut first[..values.len()], &mut second[..values.len()]);
+        // `out = g(f(x))·tangent` for the one function `f` it needs.
+        let mut through = |f: Analytic, g: fn(T) -> T| {
+            unary_slice(f, values, first);
+            for ((out, &y), &d) in out.iter_mut().zip(&*first).zip(tangents) {
+                *out = g(y) * d;
+            }
+        };
+        match op {
+            Analytic::Sin => through(Analytic::Cos, |y| y),
+            Analytic::Cos => through(Analytic::Sin, |y| -y),
+            Analytic::Tan => through(Analytic::Cos, |y| (y * y).recip()),
+            Analytic::Exp => through(Analytic::Exp, |y| y),
+            Analytic::Sinh => through(Analytic::Cosh, |y| y),
+            Analytic::Cosh => through(Analytic::Sinh, |y| y),
+            Analytic::Tanh => through(Analytic::Tanh, |y| T::one() - y * y),
+            Analytic::Sec | Analytic::Csc => {
+                unary_slice(Analytic::Sin, values, first);
+                unary_slice(Analytic::Cos, values, second);
+                for (((out, &sin), &cos), &d) in
+                    out.iter_mut().zip(&*first).zip(&*second).zip(tangents)
+                {
+                    *out = d * if op == Analytic::Sec {
+                        sin / (cos * cos)
+                    } else {
+                        -cos / (sin * sin)
+                    };
+                }
+            }
+            Analytic::Arcsin
+            | Analytic::Arccos
+            | Analytic::Arctan
+            | Analytic::Ln
+            | Analytic::Sqrt => crate::parallel::wide(|| {
+                for ((out, &x), &d) in out.iter_mut().zip(values).zip(tangents) {
+                    *out = d * match op {
+                        Analytic::Arcsin => (one - x * x).sqrt().recip(),
+                        Analytic::Arccos => -(one - x * x).sqrt().recip(),
+                        Analytic::Arctan => (one + x * x).recip(),
+                        Analytic::Ln => x.recip(),
+                        _ => ((one + one) * x.sqrt()).recip(),
+                    };
+                }
+            }),
+        }
+    }
+}
+
+/// [`tangents_slice`], on several threads when `values` is long enough.
+pub(crate) fn tangents_parallel<T: Real>(
+    op: Analytic,
+    values: &[T],
+    tangents: &[T],
+    out: &mut [T],
+) {
+    assert!(
+        values.len() == out.len() && tangents.len() == out.len(),
+        "tangents: lengths differ"
+    );
+    if !crate::parallel::plain_float::<T>() || values.len() < 2 * PARALLEL_GRAIN {
+        return tangents_slice(op, values, tangents, out);
+    }
+    // SAFETY: `T` is a plain float, which threads may share.
+    unsafe {
+        crate::parallel::for_slices_unchecked(out, PARALLEL_GRAIN, |start, window| {
+            let range = start..start + window.len();
+            tangents_slice(op, &values[range.clone()], &tangents[range], window);
         });
     }
 }

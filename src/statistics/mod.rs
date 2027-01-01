@@ -392,6 +392,19 @@ fn cast<T: Float>(value: f64) -> T {
     T::from(value).unwrap_or_else(T::nan)
 }
 
+/// `distribution`'s `statistic` at every element. Each costs tens of nanoseconds,
+/// so even a short tensor is worth splitting.
+fn evaluate_all<T: Coefficient + Float>(
+    values: &[T],
+    statistic: Statistic,
+    distribution: &Distribution<T>,
+) -> Vec<T> {
+    const GRAIN: usize = 2 * 1024;
+    crate::parallel::map(values, GRAIN, |&value| {
+        distribution.evaluate(statistic, value)
+    })
+}
+
 /// The sum of a slice, through the vectorized kernel where one applies.
 fn sum_of<T: Coefficient + Float>(values: &[T]) -> T {
     #[cfg(all(feature = "simd", any(target_arch = "aarch64", target_arch = "x86_64")))]
@@ -675,7 +688,7 @@ impl<T: Coefficient + Float> Vector<T, Host> {
 
     /// Any of the three, chosen at runtime.
     pub fn distribution(&self, statistic: Statistic, distribution: &Distribution<T>) -> Self {
-        self.map(|&value| distribution.evaluate(statistic, value))
+        Vector::new(evaluate_all(self.data(), statistic, distribution))
     }
 }
 
@@ -759,7 +772,12 @@ impl<T: Coefficient + Float> Matrix<T, Host> {
 
     /// Any of the three, chosen at runtime.
     pub fn distribution(&self, statistic: Statistic, distribution: &Distribution<T>) -> Self {
-        self.map(|&value| distribution.evaluate(statistic, value))
+        let (rows, cols) = self.shape();
+        Matrix::from_flat(
+            rows,
+            cols,
+            evaluate_all(self.data(), statistic, distribution),
+        )
     }
 
     /// The density at every element, under that element's own row or column

@@ -537,11 +537,8 @@ impl<T: Coefficient> Matrix<T, Host> {
     #[doc(hidden)]
     pub fn broadcast_right(&self, scalar: T, op: BinaryOp) -> Self {
         #[cfg(all(feature = "simd", any(target_arch = "aarch64", target_arch = "x86_64")))]
-        {
-            let mut out = vec![T::zero(); self.data.len()];
-            if simd_dispatch::broadcast(&self.data, scalar, op, false, &mut out) {
-                return Matrix::from_flat(self.rows, self.cols, out);
-            }
+        if let Some(out) = simd_dispatch::broadcast(&self.data, scalar, op, false) {
+            return Matrix::from_flat(self.rows, self.cols, out);
         }
         self.map(|&value| match op {
             BinaryOp::Add => value + scalar,
@@ -556,11 +553,8 @@ impl<T: Coefficient> Matrix<T, Host> {
     #[doc(hidden)]
     pub fn broadcast_left(&self, scalar: T, op: BinaryOp) -> Self {
         #[cfg(all(feature = "simd", any(target_arch = "aarch64", target_arch = "x86_64")))]
-        {
-            let mut out = vec![T::zero(); self.data.len()];
-            if simd_dispatch::broadcast(&self.data, scalar, op, true, &mut out) {
-                return Matrix::from_flat(self.rows, self.cols, out);
-            }
+        if let Some(out) = simd_dispatch::broadcast(&self.data, scalar, op, true) {
+            return Matrix::from_flat(self.rows, self.cols, out);
         }
         self.map(|&value| match op {
             BinaryOp::Add => scalar + value,
@@ -870,9 +864,19 @@ impl<T: Coefficient> Matrix<T, Host> {
                 if factor.is_zero() {
                     continue;
                 }
-                for j in 0..n {
-                    a[at(r, j)] = a[at(r, j)] - factor * a[at(col, j)];
-                    inv[at(r, j)] = inv[at(r, j)] - factor * inv[at(col, j)];
+                for m in [&mut a, &mut inv] {
+                    // Row `r` and the pivot row, which are never the same.
+                    let (low, high) = m.split_at_mut(r.max(col) * n);
+                    let (row, pivot) = if r < col {
+                        (&mut low[r * n..][..n], &high[..n])
+                    } else {
+                        (&mut high[..n], &low[col * n..][..n])
+                    };
+                    crate::parallel::wide(|| {
+                        for (x, &y) in row.iter_mut().zip(pivot) {
+                            *x = *x - factor * y;
+                        }
+                    });
                 }
             }
         }
@@ -890,11 +894,8 @@ impl<T: Coefficient + PartialOrd> Matrix<T, Host> {
     pub fn min(&self, other: &Self) -> Self {
         assert_same_shape(self.shape(), other.shape(), "min");
         #[cfg(all(feature = "simd", any(target_arch = "aarch64", target_arch = "x86_64")))]
-        {
-            let mut out = vec![T::zero(); self.data.len()];
-            if simd_dispatch::compare(&self.data, &other.data, Compare::Min, &mut out) {
-                return Matrix::from_flat(self.rows, self.cols, out);
-            }
+        if let Some(out) = simd_dispatch::compare(&self.data, &other.data, Compare::Min) {
+            return Matrix::from_flat(self.rows, self.cols, out);
         }
         Matrix::from_flat(
             self.rows,
@@ -916,11 +917,8 @@ impl<T: Coefficient + PartialOrd> Matrix<T, Host> {
     pub fn max(&self, other: &Self) -> Self {
         assert_same_shape(self.shape(), other.shape(), "max");
         #[cfg(all(feature = "simd", any(target_arch = "aarch64", target_arch = "x86_64")))]
-        {
-            let mut out = vec![T::zero(); self.data.len()];
-            if simd_dispatch::compare(&self.data, &other.data, Compare::Max, &mut out) {
-                return Matrix::from_flat(self.rows, self.cols, out);
-            }
+        if let Some(out) = simd_dispatch::compare(&self.data, &other.data, Compare::Max) {
+            return Matrix::from_flat(self.rows, self.cols, out);
         }
         Matrix::from_flat(
             self.rows,
@@ -953,11 +951,8 @@ impl<T: Coefficient + PartialOrd> Matrix<T, Host> {
     pub fn clamp(&self, low: T, high: T) -> Self {
         assert_ordered_bounds(&low, &high);
         #[cfg(all(feature = "simd", any(target_arch = "aarch64", target_arch = "x86_64")))]
-        {
-            let mut out = vec![T::zero(); self.data.len()];
-            if simd_dispatch::clamp(&self.data, low, high, &mut out) {
-                return Matrix::from_flat(self.rows, self.cols, out);
-            }
+        if let Some(out) = simd_dispatch::clamp(&self.data, low, high) {
+            return Matrix::from_flat(self.rows, self.cols, out);
         }
         self.map(|&value| ordered_min(ordered_max(value, low), high))
     }
@@ -1032,11 +1027,8 @@ impl<T: Coefficient + PartialOrd> Matrix<T, Host> {
 
     fn against_scalar(&self, value: T, op: Compare, scalar: fn(T, T) -> T) -> Self {
         #[cfg(all(feature = "simd", any(target_arch = "aarch64", target_arch = "x86_64")))]
-        {
-            let mut out = vec![T::zero(); self.data.len()];
-            if simd_dispatch::compare_scalar(&self.data, value, op, false, &mut out) {
-                return Matrix::from_flat(self.rows, self.cols, out);
-            }
+        if let Some(out) = simd_dispatch::compare_scalar(&self.data, value, op, false) {
+            return Matrix::from_flat(self.rows, self.cols, out);
         }
         let _ = op;
         self.map(|&element| scalar(element, value))
@@ -1053,11 +1045,8 @@ impl<T: Real> Matrix<T, Host> {
     pub fn compare(&self, other: &Self, op: Compare) -> Self {
         assert_same_shape(self.shape(), other.shape(), "compare");
         #[cfg(all(feature = "simd", any(target_arch = "aarch64", target_arch = "x86_64")))]
-        {
-            let mut out = vec![T::zero(); self.data.len()];
-            if simd_dispatch::compare(&self.data, &other.data, op, &mut out) {
-                return Matrix::from_flat(self.rows, self.cols, out);
-            }
+        if let Some(out) = simd_dispatch::compare(&self.data, &other.data, op) {
+            return Matrix::from_flat(self.rows, self.cols, out);
         }
         let values = self
             .data
@@ -1105,11 +1094,8 @@ impl<T: Real> Matrix<T, Host> {
     /// Elementwise comparison against a scalar.
     pub fn compare_scalar(&self, scalar: T, op: Compare, scalar_left: bool) -> Self {
         #[cfg(all(feature = "simd", any(target_arch = "aarch64", target_arch = "x86_64")))]
-        {
-            let mut out = vec![T::zero(); self.data.len()];
-            if simd_dispatch::compare_scalar(&self.data, scalar, op, scalar_left, &mut out) {
-                return Matrix::from_flat(self.rows, self.cols, out);
-            }
+        if let Some(out) = simd_dispatch::compare_scalar(&self.data, scalar, op, scalar_left) {
+            return Matrix::from_flat(self.rows, self.cols, out);
         }
         self.map(|&value| {
             if scalar_left {
@@ -1154,11 +1140,8 @@ impl<T: Coefficient> Matrix<T, Host> {
         assert_same_shape(self.shape(), rhs.shape(), op.name());
 
         #[cfg(all(feature = "simd", any(target_arch = "aarch64", target_arch = "x86_64")))]
-        {
-            let mut out = vec![T::zero(); self.data.len()];
-            if simd_dispatch::elementwise(&self.data, &rhs.data, op, &mut out) {
-                return Matrix::from_flat(self.rows, self.cols, out);
-            }
+        if let Some(out) = simd_dispatch::elementwise(&self.data, &rhs.data, op) {
+            return Matrix::from_flat(self.rows, self.cols, out);
         }
 
         Matrix::from_flat(
@@ -1189,6 +1172,13 @@ fn transpose_into<T: Copy + 'static>(data: &[T], rows: usize, cols: usize, out: 
     assert_eq!(out.len(), rows * cols);
     // Output rows `band` — input columns — into `out`, which holds just them.
     let transpose_band = |band: std::ops::Range<usize>, out: &mut [T]| {
+        #[cfg(all(feature = "simd", any(target_arch = "aarch64", target_arch = "x86_64")))]
+        if !band.is_empty()
+            && rows != 0
+            && simd_dispatch::transpose(&data[band.start..], (rows, band.len()), cols, out, rows)
+        {
+            return;
+        }
         for j0 in band.clone().step_by(BLOCK) {
             let j1 = (j0 + BLOCK).min(band.end);
             for i0 in (0..rows).step_by(BLOCK) {

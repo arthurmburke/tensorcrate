@@ -10,6 +10,7 @@
 //! beyond its result.
 
 use std::any::TypeId;
+use std::mem::MaybeUninit;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -74,6 +75,49 @@ fn split<T: 'static>(out: &mut [T], kernel: impl Fn(Range<usize>, &mut [T]) -> b
     ran.into_inner()
 }
 
+/// `len` elements written by `kernel`, a window at a time, on several threads
+/// when there are enough; `None` if the SIMD path did not run.
+///
+/// Each window is zeroed just before the kernel overwrites it, while it is about
+/// to be in the cache anyway, rather than all of them in a pass of their own.
+fn fresh<T: Coefficient>(
+    len: usize,
+    kernel: impl Fn(Range<usize>, &mut [T]) -> bool,
+) -> Option<Vec<T>> {
+    /// A quarter of a 32 KB L1 cache, leaving room for two operands.
+    const WINDOW: usize = 8 * 1024;
+    let window = (WINDOW / size_of::<T>().max(1)).max(1);
+    let mut out = Vec::with_capacity(len);
+    let ran = AtomicBool::new(true);
+    let fill = |start: usize, slots: &mut [MaybeUninit<T>]| {
+        for (k, slots) in slots.chunks_mut(window).enumerate() {
+            for slot in slots.iter_mut() {
+                slot.write(T::zero());
+            }
+            let start = start + k * window;
+            // SAFETY: every slot was just written.
+            let slots = unsafe { &mut *(std::ptr::from_mut(slots) as *mut [T]) };
+            if !kernel(start..start + slots.len(), slots) {
+                ran.store(false, Ordering::Relaxed);
+                return;
+            }
+        }
+    };
+    let slots = &mut out.spare_capacity_mut()[..len];
+    if !crate::parallel::plain_float::<T>() || len < 2 * PARALLEL_GRAIN {
+        fill(0, slots);
+    } else {
+        // SAFETY: `T` is a plain float, and the operands the kernel captures are
+        // slices of it.
+        unsafe { crate::parallel::for_slices_unchecked(slots, PARALLEL_GRAIN, fill) };
+    }
+    ran.into_inner().then(|| {
+        // SAFETY: every window was written.
+        unsafe { out.set_len(len) };
+        out
+    })
+}
+
 pub fn dot<T: Coefficient>(a: &[T], b: &[T]) -> Option<T> {
     if a.len() < MIN_ELEMENTS {
         return None;
@@ -90,12 +134,22 @@ pub fn dot<T: Coefficient>(a: &[T], b: &[T]) -> Option<T> {
     None
 }
 
-/// Writes `a op b` into `out`, returning whether the SIMD path ran.
-pub fn elementwise<T: Coefficient>(a: &[T], b: &[T], op: BinaryOp, out: &mut [T]) -> bool {
+/// `a op b`, or `None` if the SIMD path does not cover it.
+pub fn elementwise<T: Coefficient>(a: &[T], b: &[T], op: BinaryOp) -> Option<Vec<T>> {
+    if a.len() < MIN_ELEMENTS || op == BinaryOp::Rem {
+        return None;
+    }
+    debug_assert_eq!(b.len(), a.len());
+    fresh(a.len(), |range, out| {
+        elementwise_window(&a[range.clone()], &b[range], op, out)
+    })
+}
+
+/// [`elementwise`] into storage the caller owns, returning whether the SIMD path ran.
+pub fn elementwise_into<T: Coefficient>(a: &[T], b: &[T], op: BinaryOp, out: &mut [T]) -> bool {
     if a.len() < MIN_ELEMENTS || op == BinaryOp::Rem {
         return false;
     }
-    debug_assert!(b.len() == a.len() && out.len() == a.len());
     split(out, |range, out| {
         elementwise_window(&a[range.clone()], &b[range], op, out)
     })
@@ -128,9 +182,23 @@ fn elementwise_window<T: Coefficient>(a: &[T], b: &[T], op: BinaryOp, out: &mut 
     false
 }
 
-/// Writes the tensor/scalar broadcast into `out`, returning whether the SIMD
-/// path ran. Allocation-free for the same reason as [`elementwise`].
+/// The tensor/scalar broadcast, or `None` if the SIMD path does not cover it.
 pub fn broadcast<T: Coefficient>(
+    values: &[T],
+    scalar: T,
+    op: BinaryOp,
+    scalar_left: bool,
+) -> Option<Vec<T>> {
+    if values.len() < MIN_ELEMENTS || op == BinaryOp::Rem {
+        return None;
+    }
+    fresh(values.len(), |range, out| {
+        broadcast_window(&values[range], scalar, op, scalar_left, out)
+    })
+}
+
+/// [`broadcast`] into storage the caller owns, returning whether the SIMD path ran.
+pub fn broadcast_into<T: Coefficient>(
     values: &[T],
     scalar: T,
     op: BinaryOp,
@@ -140,7 +208,6 @@ pub fn broadcast<T: Coefficient>(
     if values.len() < MIN_ELEMENTS || op == BinaryOp::Rem {
         return false;
     }
-    debug_assert_eq!(out.len(), values.len());
     split(out, |range, out| {
         broadcast_window(&values[range], scalar, op, scalar_left, out)
     })
@@ -177,13 +244,22 @@ fn broadcast_window<T: Coefficient>(
     false
 }
 
-/// Writes the elementwise comparison into `out`, returning whether the SIMD
-/// path ran.
-pub fn compare<T: Coefficient>(a: &[T], b: &[T], op: Compare, out: &mut [T]) -> bool {
+/// The elementwise comparison, or `None` if the SIMD path does not cover it.
+pub fn compare<T: Coefficient>(a: &[T], b: &[T], op: Compare) -> Option<Vec<T>> {
+    if a.len() < MIN_ELEMENTS {
+        return None;
+    }
+    debug_assert_eq!(b.len(), a.len());
+    fresh(a.len(), |range, out| {
+        compare_window(&a[range.clone()], &b[range], op, out)
+    })
+}
+
+/// [`compare`] into storage the caller owns, returning whether the SIMD path ran.
+pub fn compare_into<T: Coefficient>(a: &[T], b: &[T], op: Compare, out: &mut [T]) -> bool {
     if a.len() < MIN_ELEMENTS {
         return false;
     }
-    debug_assert!(b.len() == a.len() && out.len() == a.len());
     split(out, |range, out| {
         compare_window(&a[range.clone()], &b[range], op, out)
     })
@@ -214,9 +290,24 @@ fn compare_window<T: Coefficient>(a: &[T], b: &[T], op: Compare, out: &mut [T]) 
     false
 }
 
-/// Writes the comparison against a splatted scalar into `out`, returning
-/// whether the SIMD path ran.
+/// The comparison against a splatted scalar, or `None` if the SIMD path does not
+/// cover it.
 pub fn compare_scalar<T: Coefficient>(
+    values: &[T],
+    scalar: T,
+    op: Compare,
+    scalar_left: bool,
+) -> Option<Vec<T>> {
+    if values.len() < MIN_ELEMENTS {
+        return None;
+    }
+    fresh(values.len(), |range, out| {
+        compare_scalar_window(&values[range], scalar, op, scalar_left, out)
+    })
+}
+
+/// [`compare_scalar`] into storage the caller owns, returning whether the SIMD path ran.
+pub fn compare_scalar_into<T: Coefficient>(
     values: &[T],
     scalar: T,
     op: Compare,
@@ -226,7 +317,6 @@ pub fn compare_scalar<T: Coefficient>(
     if values.len() < MIN_ELEMENTS {
         return false;
     }
-    debug_assert_eq!(out.len(), values.len());
     split(out, |range, out| {
         compare_scalar_window(&values[range], scalar, op, scalar_left, out)
     })
@@ -263,14 +353,12 @@ fn compare_scalar_window<T: Coefficient>(
     false
 }
 
-/// Writes the clamped values into `out`, returning whether the SIMD path
-/// ran.
-pub fn clamp<T: Coefficient>(values: &[T], low: T, high: T, out: &mut [T]) -> bool {
+/// The clamped values, or `None` if the SIMD path does not cover them.
+pub fn clamp<T: Coefficient>(values: &[T], low: T, high: T) -> Option<Vec<T>> {
     if values.len() < MIN_ELEMENTS {
-        return false;
+        return None;
     }
-    debug_assert_eq!(out.len(), values.len());
-    split(out, |range, out| {
+    fresh(values.len(), |range, out| {
         clamp_window(&values[range], low, high, out)
     })
 }
@@ -666,6 +754,25 @@ pub fn matmul_add<T: Coefficient>(
     false
 }
 
+/// Multiply-adds per thread for a matrix-vector product, which reads each
+/// element of the matrix once.
+const MATVEC_GRAIN: usize = 128 * 1024;
+
+/// Run `kernel` over bands of the rows of a matrix-vector product and the
+/// matching windows of `out`, on several threads when it is large enough. Each
+/// row is summed whole, so the split changes no rounding.
+fn dot_split<T: Send>(
+    rows: usize,
+    cols: usize,
+    out: &mut [T],
+    kernel: impl Fn(Range<usize>, &mut [T]) + Sync,
+) {
+    assert_eq!(out.len(), rows);
+    crate::parallel::for_slices(out, MATVEC_GRAIN.div_ceil(cols.max(1)), |start, window| {
+        kernel(start..start + window.len(), window);
+    });
+}
+
 /// Writes `matrix·vector` into `out`, returning whether the SIMD path ran.
 ///
 /// Row-times-vector: each output is a dot product of a matrix row with the
@@ -686,9 +793,10 @@ pub fn matvec<T: Coefficient>(
             as_slice::<T, f32>(vector),
             as_slice_mut::<T, f32>(out),
         ) {
-            for (row, slot) in out.iter_mut().enumerate() {
-                *slot = crate::simd::f32k::dot(&m[row * cols..row * cols + cols], v);
-            }
+            dot_split(rows, cols, out, |band, out| {
+                let m = &m[band.start * cols..band.end * cols];
+                crate::simd::f32k::dot_rows(m, v, band.len(), |row, sum| out[row] = sum);
+            });
             return true;
         }
         if let (Some(m), Some(v), Some(out)) = (
@@ -696,9 +804,10 @@ pub fn matvec<T: Coefficient>(
             as_slice::<T, f64>(vector),
             as_slice_mut::<T, f64>(out),
         ) {
-            for (row, slot) in out.iter_mut().enumerate() {
-                *slot = crate::simd::f64k::dot(&m[row * cols..row * cols + cols], v);
-            }
+            dot_split(rows, cols, out, |band, out| {
+                let m = &m[band.start * cols..band.end * cols];
+                crate::simd::f64k::dot_rows(m, v, band.len(), |row, sum| out[row] = sum);
+            });
             return true;
         }
     }
@@ -714,16 +823,15 @@ pub fn sums_in_bands<T: 'static>(rows: usize, cols: usize) -> bool {
 /// The dot product of each row of `matrix`, some rows of a larger one, with
 /// `vector`: those rows of [`matvec`].
 pub fn dot_rows<T: Coefficient>(matrix: &[T], vector: &[T], out: &mut [T]) {
-    for (slot, row) in out.iter_mut().zip(matrix.chunks_exact(vector.len())) {
-        // SAFETY: the casts check that the types are the same.
-        unsafe {
-            if let (Some(row), Some(vector)) = (as_slice::<T, f32>(row), as_slice(vector)) {
-                *slot = from_f32(crate::simd::f32k::dot(row, vector));
-            } else if let (Some(row), Some(vector)) = (as_slice::<T, f64>(row), as_slice(vector)) {
-                *slot = from_f64(crate::simd::f64k::dot(row, vector));
-            } else {
-                unreachable!("checked by `sums_in_bands`");
-            }
+    let rows = out.len();
+    // SAFETY: the casts check that the types are the same.
+    unsafe {
+        if let (Some(m), Some(v)) = (as_slice::<T, f32>(matrix), as_slice(vector)) {
+            crate::simd::f32k::dot_rows(m, v, rows, |row, sum| out[row] = from_f32(sum));
+        } else if let (Some(m), Some(v)) = (as_slice::<T, f64>(matrix), as_slice(vector)) {
+            crate::simd::f64k::dot_rows(m, v, rows, |row, sum| out[row] = from_f64(sum));
+        } else {
+            unreachable!("checked by `sums_in_bands`");
         }
     }
 }
@@ -769,9 +877,10 @@ pub fn matvec_add<T: Coefficient>(
             as_slice::<T, f32>(vector),
             as_slice_mut::<T, f32>(addend),
         ) {
-            for (row, slot) in addend.iter_mut().enumerate() {
-                *slot += crate::simd::f32k::dot(&m[row * cols..row * cols + cols], v);
-            }
+            dot_split(rows, cols, addend, |band, out| {
+                let m = &m[band.start * cols..band.end * cols];
+                crate::simd::f32k::dot_rows(m, v, band.len(), |row, sum| out[row] += sum);
+            });
             return true;
         }
         if let (Some(m), Some(v), Some(addend)) = (
@@ -779,9 +888,10 @@ pub fn matvec_add<T: Coefficient>(
             as_slice::<T, f64>(vector),
             as_slice_mut::<T, f64>(addend),
         ) {
-            for (row, slot) in addend.iter_mut().enumerate() {
-                *slot += crate::simd::f64k::dot(&m[row * cols..row * cols + cols], v);
-            }
+            dot_split(rows, cols, addend, |band, out| {
+                let m = &m[band.start * cols..band.end * cols];
+                crate::simd::f64k::dot_rows(m, v, band.len(), |row, sum| out[row] += sum);
+            });
             return true;
         }
     }
@@ -803,12 +913,136 @@ pub fn vecmat<T: Coefficient>(
     matmul(vector, matrix, 1, rows, cols, out)
 }
 
-/// In-place radix-2 FFT for power-of-two `f32` lengths. Returns `false` (so
+/// What [`correlate`] computes, but for its slices.
+#[derive(Copy, Clone)]
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+pub struct Correlation {
+    pub input: (usize, usize),
+    pub window: (usize, usize),
+    /// Read the input backwards from each output element, passing over the terms
+    /// outside it: the gradient of a correlation with respect to its input.
+    pub reverse: bool,
+    pub output: (usize, usize),
+}
+
+/// Writes a two-dimensional correlation into `out`, returning whether the SIMD
+/// path ran. Each element accumulates the same terms in the same order as the
+/// scalar loop, so the two agree bit for bit.
+#[cfg_attr(not(target_arch = "x86_64"), allow(unused_variables))]
+pub fn correlate<T: Coefficient>(
+    input: &[T],
+    taps: &[T],
+    shapes: Correlation,
+    out: &mut [T],
+) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let Correlation {
+            input: from,
+            window,
+            reverse,
+            output: (rows, cols),
+        } = shapes;
+        assert_eq!(rows * cols, out.len(), "correlate: output length");
+        let grain = MATMUL_GRAIN.div_ceil((window.0 * window.1 * cols).max(1));
+        macro_rules! run {
+            ($t:ty, $kernel:path) => {
+                // SAFETY: the casts check that the types are the same.
+                if let (Some(input), Some(taps), Some(out)) = unsafe {
+                    (
+                        as_slice::<T, $t>(input),
+                        as_slice::<T, $t>(taps),
+                        as_slice_mut::<T, $t>(out),
+                    )
+                } {
+                    let ran = AtomicBool::new(true);
+                    let base = crate::parallel::Shared(out.as_mut_ptr());
+                    crate::parallel::for_ranges(rows, grain, 6, |band| {
+                        // SAFETY: the bands are disjoint windows of `out`, which
+                        // is borrowed mutably for the whole call.
+                        let out = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                base.at(band.start * cols),
+                                band.len() * cols,
+                            )
+                        };
+                        if !$kernel(input, from, taps, window, reverse, band, cols, out) {
+                            ran.store(false, Ordering::Relaxed);
+                        }
+                    });
+                    return ran.into_inner();
+                }
+            };
+        }
+        run!(f32, crate::simd::f32k::correlate);
+        run!(f64, crate::simd::f64k::correlate);
+    }
+    false
+}
+
+/// Move element `(i, j)` of a `rows × cols` matrix from `i·step + j` in `data` to
+/// `j·stride + i` in `out`, returning whether the SIMD path ran.
+#[cfg_attr(not(target_arch = "x86_64"), allow(unused_variables))]
+pub fn transpose<T: Copy + 'static>(
+    data: &[T],
+    (rows, cols): (usize, usize),
+    step: usize,
+    out: &mut [T],
+    stride: usize,
+) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: the casts check that the types are the same.
+    unsafe {
+        use crate::simd::transpose::{Places, f32s, f64s};
+        let places = Places {
+            rows,
+            cols,
+            step,
+            stride,
+        };
+        if let (Some(data), Some(out)) = (as_slice::<T, f32>(data), as_slice_mut::<T, f32>(out)) {
+            return f32s(data, out, places);
+        }
+        if let (Some(data), Some(out)) = (as_slice::<T, f64>(data), as_slice_mut::<T, f64>(out)) {
+            return f64s(data, out, places);
+        }
+    }
+    false
+}
+
+/// The first position of a value equal to `wanted`, or `None` if the SIMD path
+/// does not cover `T`.
+#[cfg_attr(not(target_arch = "x86_64"), allow(unused_variables))]
+pub fn position<T: Coefficient>(values: &[T], wanted: T) -> Option<Option<usize>> {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: the casts check that the types are the same.
+    unsafe {
+        let wanted = std::slice::from_ref(&wanted);
+        if let (Some(v), Some(x)) = (as_slice::<T, f32>(values), as_slice::<T, f32>(wanted)) {
+            return Some(crate::simd::f32k::position(v, x[0]));
+        }
+        if let (Some(v), Some(x)) = (as_slice::<T, f64>(values), as_slice::<T, f64>(wanted)) {
+            return Some(crate::simd::f64k::position(v, x[0]));
+        }
+    }
+    None
+}
+
+/// In-place radix-2 FFT for power-of-two `f32` lengths, and on x86-64 `f64`
+/// ones, bit for bit the generic transform. Returns `false` (so
 /// the caller keeps the generic path) for every other element type or shape.
 /// `direction` is `-1.0` forward, `+1.0` inverse; normalization stays with
 /// the caller.
 pub fn radix2_fft<T: Coefficient>(output: &mut [Complex<T>], direction: f64) -> bool {
     let n = output.len();
+    #[cfg(target_arch = "x86_64")]
+    if is::<T, f64>() && n >= MIN_FFT_LENGTH && n.is_power_of_two() {
+        // SAFETY: as below, for `f64`.
+        let buf =
+            unsafe { std::slice::from_raw_parts_mut(output.as_mut_ptr().cast::<f64>(), 2 * n) };
+        crate::simd::fft_f64::radix2(buf, n, direction);
+        return true;
+    }
     if n < MIN_FFT_LENGTH || !n.is_power_of_two() || !is::<T, f32>() {
         return false;
     }
